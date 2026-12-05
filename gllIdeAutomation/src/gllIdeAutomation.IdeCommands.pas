@@ -393,6 +393,67 @@ begin
 end;
 
 /// <summary>
+///   Force-closes every open project group that has a file on disk, losing any change the IDE holds for it, and so its
+///   projects with it.  ToolsAPI has no modified flag for a group, and a group the IDE marks changed (switching the
+///   active project is enough) is neither an edited buffer nor a project option, so <see cref="CollectModified"/> cannot
+///   list it, and closing the IDE then stopped at "Save changes to project group ...?" (measured 2026-12-05).  A group
+///   with no file (or only a bare name) is left: the IDE never asks about the one it invents round a single project
+///   (<see cref="CollectModified"/>, measured over four closes).
+/// </summary>
+/// <remarks>
+///   Each group is found afresh after a close (closing a group closes its projects, and an interface to a closed module
+///   must not be used again).  A group still open after the IDE said it closed it is <c>CloseFailed</c>, not a second
+///   close, so the loop ends: every pass either closes a group not yet closed or raises.
+/// </remarks>
+/// <returns>The file names of the groups closed.</returns>
+/// <exception cref="EAutoError">
+///   <c>CloseFailed</c> when the IDE declined to close a group or it stayed open; <c>error.data</c> lists the groups
+///   already closed (their changes are gone).
+/// </exception>
+function ForceCloseProjectGroups: TJSONArray;
+begin
+
+  Result := TJSONArray.Create;
+  try
+    while True do
+    begin
+      var oGroup: IOTAModule := nil;
+      var oServices := ModuleServices;
+      for var iModule := 0 to oServices.ModuleCount - 1 do
+      begin
+        var oModule := oServices.Modules[ iModule ];
+        if Supports( oModule, IOTAProjectGroup ) and ( ExtractFileDrive( oModule.FileName ) <> '' ) and
+          FileExists( oModule.FileName ) then
+        begin
+          oGroup := oModule;
+          Break;
+        end;
+      end;
+      if oGroup = nil then
+        Exit;
+
+      var sFile := oGroup.FileName;
+      var bAgain := False;
+      for var oClosed in Result do
+        if SameText( oClosed.Value, sFile ) then
+          bAgain := True;
+      if bAgain or not oGroup.CloseModule( True ) then
+      begin
+        var oData := Result;
+        Result := nil;
+        raise EAutoError.CreateCodeData( 'CloseFailed', 'The IDE did not close the project group ' + sFile +
+          '; error.data lists the groups already closed', oData );
+      end;
+      Result.Add( sFile );
+    end;
+  except
+    Result.Free;
+    raise;
+  end;
+
+end;
+
+/// <summary>
 ///   <c>ide_quit</c>: closes the IDE without leaving it waiting on a question nobody can answer.
 ///   The IDE's "save changes?" prompt is modal - in Delphi 13 a VCL <c>TMessageForm</c> captioned
 ///   "Confirm" (measured; GxInspect saw a plain API message box in older IDEs) - so a script that
@@ -408,11 +469,15 @@ end;
 ///   <c>refuse</c> (close only when nothing is unsaved), <c>save</c> (save everything first), <c>discard</c>
 ///   (force-close every modified module, losing the changes) or <c>ask</c> (close and let the IDE ask whatever it likes).
 /// </param>
-/// <returns><c>{ closing:true, mode, saved|discarded:[...] }</c>; the IDE closes shortly after the answer.</returns>
+/// <returns>
+///   <c>{ closing:true, mode, saved|discarded:[...], closedGroups:[...] }</c> (<c>closedGroups</c> in discard mode only);
+///   the IDE closes shortly after the answer.
+/// </returns>
 /// <exception cref="EAutoError">
 ///   <c>Modified</c> in refuse mode when anything is unsaved, with the list in <c>error.data</c>;
 ///   <c>Untitled</c> in save mode when a file has never been saved, since saving it opens Save As;
-///   <c>SaveFailed</c> / <c>CloseFailed</c> when the IDE declined.
+///   <c>SaveFailed</c> / <c>CloseFailed</c> when the IDE declined (for a project group in discard mode, see
+///   <see cref="ForceCloseProjectGroups"/>).
 /// </exception>
 function QuitOnMainThread( const sMode: string ): TJSONObject;
 begin
@@ -491,6 +556,10 @@ begin
     end
     else if sMode <> 'ask' then
       raise EAutoError.CreateCode( 'BadRequest', 'ide_quit mode is refuse, save, discard or ask' );
+
+    //  After the modules: a group closed first would close its projects with them, unlisted in discarded.
+    if QuitForceClosesProjectGroups( sMode ) then
+      oRes.AddPair( 'closedGroups', ForceCloseProjectGroups );
 
     DeferToMainThread(
       procedure

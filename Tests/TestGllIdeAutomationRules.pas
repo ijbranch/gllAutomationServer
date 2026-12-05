@@ -112,6 +112,11 @@ type
     /// <summary>Closing is blocked while anything is being debugged, unless the caller asked for it to be ended.</summary>
     [Test] procedure DebugSessionBlocksQuit_UnlessTerminating;
     /// <summary>
+    ///   Proves only discard force-closes the project groups: without it a changed group stalls the quit at its "Save
+    ///   changes to project group?" prompt, and refuse, save and ask must never lose a group's changes unasked.
+    /// </summary>
+    [Test] procedure QuitForceClosesProjectGroups_OnlyWhenDiscarding;
+    /// <summary>
     ///   EventShape gives a method type's parameters as the disassembler's handlers are checked against: var, out and
     ///   const kept, names dropped; a function type gives 'function' and a non-method type ''.
     /// </summary>
@@ -465,6 +470,16 @@ begin
   Assert.IsFalse( DebugSessionBlocksQuit( 0, False ), 'nothing debugged' );
   Assert.IsTrue( DebugSessionBlocksQuit( 1, False ), 'one process, not told to end it' );
   Assert.IsFalse( DebugSessionBlocksQuit( 2, True ), 'told to end them' );
+
+end;
+
+procedure TTestGllIdeAutomationRules.QuitForceClosesProjectGroups_OnlyWhenDiscarding;
+begin
+
+  Assert.IsTrue( QuitForceClosesProjectGroups( 'discard' ), 'discard closes the groups' );
+  Assert.IsFalse( QuitForceClosesProjectGroups( 'refuse' ), 'refuse' );
+  Assert.IsFalse( QuitForceClosesProjectGroups( 'save' ), 'save' );
+  Assert.IsFalse( QuitForceClosesProjectGroups( 'ask' ), 'ask' );
 
 end;
 

@@ -13,8 +13,9 @@ error-prone. This makes the IDE inspectable instead.
 Delphi **13 Florence** (RAD Studio 37.0), Win32 or Win64. Proprietary - GITLAK Software, source
 published for reference (MIT-licensed until the relicensing commit of 2026-10-13; see `LICENSE` at the
 repository root).
-Current version: **1.2.0** (tagged `gllIdeAutomation-v1.2.0`, 2026-09-29) — see [CHANGELOG.md](CHANGELOG.md). It carries
-wire protocol `0.9`; the previous release, 1.0.1, carried `0.7`. There is no 1.1.0 release: that number was
+Current version: **1.2.1** (2026-12-05: `ide_quit` `discard` closes project groups) — see [CHANGELOG.md](CHANGELOG.md).
+The last tag is `gllIdeAutomation-v1.2.0` (2026-09-29), which carried wire protocol `0.9`; the previous release, 1.0.1,
+carried `0.7`. There is no 1.1.0 release: that number was
 only ever an untagged working version. (1.0.0 was tagged earlier the same day as 1.0.1 and
 superseded within hours; never take 1.0.0.)
 

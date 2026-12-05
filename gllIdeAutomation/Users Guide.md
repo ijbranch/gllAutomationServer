@@ -524,7 +524,10 @@ captioned "Confirm"), so a script that reaches it waits for a person. `ide_quit`
 
 The default `refuse` fails with `Modified` and the list rather than closing. Use `discard` in
 scripts: the IDE changes files merely by opening them, so `save` writes churn. This matters before
-a Release package build, which fails with `F2039` while the IDE has the package loaded.
+a Release package build, which fails with `F2039` while the IDE has the package loaded.  `discard`
+also closes any open project group, without saving it: switching the active project is enough for
+the IDE to ask about a group, and `ide_modified` cannot see that.  The answer lists the groups it
+closed in `closedGroups` (since 1.2.1).
 
 **The menu.** `ide_menu` lists the menu bar, or a branch by path; `ide_menu_click` clicks:
 

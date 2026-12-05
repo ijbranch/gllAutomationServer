@@ -247,6 +247,15 @@ function FindFileMatch( const ACandidates: TArray<TArray<string>>; const AWanted
 function DebugSessionBlocksQuit( AProcessCount: Integer; ATerminate: Boolean ): Boolean;
 
 /// <summary>
+///   Whether closing the IDE in this mode must also force-close every saved project group.  A group the IDE marks
+///   changed (switching the active project is enough) is not a module edit nor a project option, so nothing else
+///   discards it, and closing then stops at "Save changes to project group ...?" (measured 2026-12-05).
+/// </summary>
+/// <param name="AMode">The <c>ide_quit</c> mode: <c>refuse</c>, <c>save</c>, <c>discard</c> or <c>ask</c>.</param>
+/// <returns>True for <c>discard</c> only.</returns>
+function QuitForceClosesProjectGroups( const AMode: string ): Boolean;
+
+/// <summary>
 ///   The parameters of a method type as its type information has them: type names only, each with <c>var</c>,
 ///   <c>out</c> or <c>const</c> in front where it has that, e.g. <c>TObject; var Int64; var string</c>, so a handler
 ///   can be checked against the shape it is about to be called with. Ported from GxInspect's <c>EventShape</c>.
@@ -534,6 +543,13 @@ function DebugSessionBlocksQuit( AProcessCount: Integer; ATerminate: Boolean ): 
 begin
 
   Result := ( AProcessCount > 0 ) and not ATerminate;
+
+end;
+
+function QuitForceClosesProjectGroups( const AMode: string ): Boolean;
+begin
+
+  Result := SameText( AMode, 'discard' );
 
 end;
 
