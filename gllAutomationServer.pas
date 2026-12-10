@@ -219,6 +219,20 @@ type
     class function IsRunning: Boolean;
     /// <summary>The bound loopback port (0 if not running).</summary>
     class function Port: Word;
+    /// <summary>
+    ///   How many client connections have a server thread that has not yet ended.  A connection's thread frees its
+    ///   context, its connection and itself before it exits, so a connection leaves this count only after every free.
+    ///   0 when the server is not running.
+    /// </summary>
+    /// <returns>The number of connections not yet released.</returns>
+    /// <remarks>
+    ///   For a caller that must not move on while a connection's thread is still releasing memory, such as a test
+    ///   whose per-test leak check would otherwise count the server's late frees ( a client has its reply before the
+    ///   server's thread has finished ).  Call it on the main thread, as Start and Stop are:  it reads the running
+    ///   server, which Stop frees.  Indy's own lists ( active yarns, contexts ) are left before the connection is freed,
+    ///   so they cannot answer this.
+    /// </remarks>
+    class function ActiveConnections: Integer;
   end;
 
 implementation
@@ -307,6 +321,16 @@ type
     FDiscoveryPath: string;
     /// <summary>Set to 1 by <c>close</c> on the main thread; the worker that wrote its reply clears it and only then queues the close, so the reply is never lost to the app's exit.</summary>
     FCloseRequested: Integer;
+    /// <summary>
+    ///   A duplicated handle on each connection's thread whose end has not yet been seen.  A connection thread frees
+    ///   itself (context, connection, the thread object) before it exits, so a signalled handle means every free is done.
+    ///   Guarded by <see cref="FConnLock"/>.
+    /// </summary>
+    FConnThreads: TList<THandle>;
+    /// <summary>Guards <see cref="FConnThreads"/>: connection threads add to it, callers of <c>ActiveConnections</c> read it.</summary>
+    FConnLock: TCriticalSection;
+    /// <summary>Closes and drops the handles of connection threads that have ended.  The caller holds <see cref="FConnLock"/>.</summary>
+    procedure PruneEndedConnections;
     /// <summary>Indy <c>OnConnect</c> handler: applies this connection's request-line size policy (worker thread).</summary>
     /// <param name="AContext">The Indy connection context.</param>
     procedure DoConnect( AContext: TIdContext );
@@ -331,6 +355,9 @@ type
     constructor Create( const AAppName: string );
     /// <summary>Stops the listener and removes the discovery file.</summary>
     destructor Destroy; override;
+    /// <summary>How many connection threads have not yet ended (see <see cref="FConnThreads"/>).</summary>
+    /// <returns>The number of connections whose thread is still running or still freeing.</returns>
+    function ConnectionThreadCount: Integer;
     /// <summary>The bound loopback port (0 before binding).</summary>
     property Port: Word read FPort;
   end;
@@ -641,6 +668,8 @@ begin
   FToken            := TGuid.NewGuid.ToString;
   FPort             := 0;
 
+  FConnLock         := TCriticalSection.Create;
+  FConnThreads      := TList<THandle>.Create;
   FServer           := TIdTCPServer.Create( nil );
   FServer.OnConnect := DoConnect;
   FServer.OnExecute := DoExecute;
@@ -735,6 +764,14 @@ begin
     FServer.Free;
   end;
 
+  //  Deactivation above has stopped every connection thread that could still call DoConnect; one already in its own
+  //  clean-up may still be freeing, which only means its handle is closed here unsignalled.
+  if Assigned( FConnThreads ) then
+    for var hThread in FConnThreads do
+      CloseHandle( hThread );
+  FConnThreads.Free;
+  FConnLock.Free;
+
   inherited;
 
 end;
@@ -785,6 +822,49 @@ begin
   //  see MAX_REQUEST_BYTES. Set per connection, because the IOHandler is per connection.
   AContext.Connection.IOHandler.MaxLineLength := MAX_REQUEST_BYTES;
   AContext.Connection.IOHandler.MaxLineAction := maException;
+
+  //  This handler runs on the connection's own thread: keep a real handle on it, so ActiveConnections can tell when
+  //  the thread has finished freeing everything it allocated.
+  var hThread       := THandle( 0 );
+  if not DuplicateHandle( GetCurrentProcess, GetCurrentThread, GetCurrentProcess, @hThread, SYNCHRONIZE, False, 0 ) then
+    RaiseLastOSError;
+  try
+    FConnLock.Enter;
+    try
+      PruneEndedConnections;
+      FConnThreads.Add( hThread );
+    finally
+      FConnLock.Leave;
+    end;
+  except
+    CloseHandle( hThread ); // not stored, so nothing else would close it
+    raise;
+  end;
+
+end;
+
+procedure TServerImpl.PruneEndedConnections;
+begin
+
+  for var iIdx := FConnThreads.Count - 1 downto 0 do
+    if WaitForSingleObject( FConnThreads[ iIdx ], 0 ) = WAIT_OBJECT_0 then
+    begin
+      CloseHandle( FConnThreads[ iIdx ] );
+      FConnThreads.Delete( iIdx );
+    end;
+
+end;
+
+function TServerImpl.ConnectionThreadCount: Integer;
+begin
+
+  FConnLock.Enter;
+  try
+    PruneEndedConnections;
+    Result          := FConnThreads.Count;
+  finally
+    FConnLock.Leave;
+  end;
 
 end;
 
@@ -4779,6 +4859,15 @@ class function TAutomationServer.Port: Word;
 begin
 
   Result            := if Assigned( GImpl ) then GImpl.Port else 0;
+
+end;
+
+class function TAutomationServer.ActiveConnections: Integer;
+begin
+
+  if not Assigned( GImpl ) then
+    Exit( 0 );
+  Result            := GImpl.ConnectionThreadCount;
 
 end;
 

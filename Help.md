@@ -229,6 +229,8 @@ TAutomationServer = class
   class procedure Stop;                             // stop + delete discovery file
   class function  IsRunning: Boolean;
   class function  Port: Word;
+  class function  ActiveConnections: Integer;       // connections not yet released (0 when stopped);
+                                                    // a test waits for its prior count so late frees are not a leak
   // commands from outside this unit
   class procedure RegisterCommand( const AName: string; const AHandler: TAutomationCommand;
     AThread: TAutomationCommandThread = actMainThread );

@@ -760,6 +760,8 @@ function TTestGllAutomationServer.SendLine( const ALine: string; ADelayMs: Integ
 begin
 
   var iPort := TAutomationServer.Port;
+  //  Counted before connecting:  another connection can be open for the whole test.
+  var iBefore := TAutomationServer.ActiveConnections;
   var sReply := '';
   var sFailure := '';
   var bDone := False;
@@ -806,6 +808,20 @@ begin
 
   if sFailure <> '' then
     Assert.Fail( 'request failed: ' + sFailure );
+
+  //  The reply arrives before the server's connection thread has freed what it allocated for this request; a test
+  //  that ends in that window has its per-test leak check count those late frees as a leak ( seen with the over-long
+  //  request, which the server answers and then disconnects ).  Wait for the server to release this connection.
+  var rRelease := TStopwatch.StartNew;
+  //  Pumped, as the wait for the reply is:  a connection thread can be finishing a Synchronize to this thread.
+  while ( TAutomationServer.ActiveConnections > iBefore ) and ( rRelease.ElapsedMilliseconds < REQUEST_TIMEOUT ) do
+  begin
+    CheckSynchronize( 1 );
+    Application.ProcessMessages;
+  end;
+  if TAutomationServer.ActiveConnections > iBefore then
+    Assert.Fail( Format( 'the server still holds the connection %d ms after replying', [ REQUEST_TIMEOUT ] ) );
+
   Result := sReply;
 
 end;
