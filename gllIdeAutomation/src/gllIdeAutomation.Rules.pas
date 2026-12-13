@@ -137,6 +137,15 @@ function ParseAddressText( const AText: string; out AValue: UInt64 ): Boolean;
 /// <exception cref="EAutoError"><c>BadRequest</c> when it is missing or unreadable.</exception>
 function AddressArgument( AReq: TJSONObject; const AKey, ACommand: string ): UInt64;
 
+/// <summary>
+///   Reads <c>debug_breakpoint_data</c>'s <c>length</c>: 1, 2, 4 or 8 bytes, 4 when it is left out.  Those are the sizes
+///   one x86 / x64 debug register watches, which is what a data breakpoint is.
+/// </summary>
+/// <param name="AReq">The request.</param>
+/// <returns>The length in bytes.</returns>
+/// <exception cref="EAutoError"><c>BadRequest</c> for any other length, or one that is not a number.</exception>
+function DataBreakpointLengthArgument( AReq: TJSONObject ): Integer;
+
 /// <summary>Whether a file argument names the module the IDE has in front: absent, empty or <c>.</c>.</summary>
 /// <param name="AFileId">The argument.</param>
 /// <returns>True for the current module.</returns>
@@ -379,6 +388,27 @@ begin
 
   if not ( ( oValue is TJSONString ) and ParseAddressText( TJSONString( oValue ).Value, Result ) ) then
     raise EAutoError.CreateCode( 'BadRequest', Format( '%s needs "%s": a number, or hex as $1234 or 0x1234', [ ACommand, AKey ] ) );
+
+end;
+
+function DataBreakpointLengthArgument( AReq: TJSONObject ): Integer;
+const
+  /// <summary>Watched when no length is given: an Integer or a pointer's low half.</summary>
+  DEFAULT_LENGTH = 4;
+begin
+
+  var oValue := AReq.GetValue( 'length' );
+  if oValue = nil then
+    Exit( DEFAULT_LENGTH );
+  //  Read as a double first, so 4.5 is refused rather than truncated to 4.
+  var dLength := -1.0;
+  if oValue is TJSONNumber then
+    dLength := TJSONNumber( oValue ).AsDouble;
+  if ( dLength = 1 ) or ( dLength = 2 ) or ( dLength = 4 ) or ( dLength = 8 ) then
+    Result := Trunc( dLength )
+  else
+    raise EAutoError.CreateCode( 'BadRequest', 'debug_breakpoint_data''s "length" is 1, 2, 4 or 8 bytes, the sizes a debug ' +
+      'register watches' );
 
 end;
 

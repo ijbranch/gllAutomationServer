@@ -72,6 +72,11 @@ type
     /// <summary>Addresses read as decimal, <c>$hex</c> or <c>0xhex</c>, with space around; a bare prefix or rubbish is refused.</summary>
     [Test] procedure ParseAddressText_ReadsTheThreeForms;
     /// <summary>
+    ///   A data breakpoint's length is one a debug register watches (1, 2, 4, 8; 4 when left out); any other, a fraction or
+    ///   text is refused before the debugger is asked, rather than truncated into one it would take.
+    /// </summary>
+    [Test] procedure DataBreakpointLength_TakesTheRegisterSizesOnly;
+    /// <summary>
     ///   A file argument with a path matches that path only; a bare name matches the file name in any folder; with
     ///   AByBase the extensions are ignored, which is how a form is found from its unit or its .dfm.  Case is ignored.
     /// </summary>
@@ -281,6 +286,42 @@ begin
   Assert.IsFalse( ParseAddressText( '0x', iValue ), 'a bare 0x' );
   Assert.IsFalse( ParseAddressText( '$', iValue ), 'a bare $' );
   Assert.IsFalse( ParseAddressText( 'main', iValue ), 'rubbish' );
+
+end;
+
+procedure TTestGllIdeAutomationRules.DataBreakpointLength_TakesTheRegisterSizesOnly;
+begin
+
+  for var sGood in [ '1', '2', '4', '8' ] do
+  begin
+    var oReq := TJSONObject.ParseJSONValue( '{"length":' + sGood + '}' ) as TJSONObject;
+    try
+      Assert.AreEqual( StrToInt( sGood ), DataBreakpointLengthArgument( oReq ), sGood );
+    finally
+      oReq.Free;
+    end;
+  end;
+
+  var oNone := TJSONObject.Create;
+  try
+    Assert.AreEqual( 4, DataBreakpointLengthArgument( oNone ), 'left out' );
+  finally
+    oNone.Free;
+  end;
+
+  for var sBad in [ '0', '3', '16', '-4', '4.5', '"4"', 'null' ] do
+  begin
+    var oReq := TJSONObject.ParseJSONValue( '{"length":' + sBad + '}' ) as TJSONObject;
+    try
+      Assert.WillRaise(
+        procedure
+        begin
+          DataBreakpointLengthArgument( oReq );
+        end, EAutoError, sBad );
+    finally
+      oReq.Free;
+    end;
+  end;
 
 end;
 

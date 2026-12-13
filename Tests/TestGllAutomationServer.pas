@@ -135,6 +135,14 @@ type
     FModalOwner: TForm;
     /// <summary>How often FDlgD's Same button ran.</summary>
     FSameDClicks: Integer;
+    /// <summary>The form the check tests read: one control for each kind of finding, and lookalikes that are none.</summary>
+    FCheckForm: TForm;
+    /// <summary>Builds <c>FCheckForm</c>.</summary>
+    procedure BuildCheckForm;
+    /// <summary>The findings of one <c>check</c> reply as <c>kind:name</c> texts, sorted, for an exact comparison.</summary>
+    /// <param name="AReply">The reply.</param>
+    /// <returns>The texts, joined with <c>|</c>.</returns>
+    function FindingKeys( AReply: TJSONObject ): string;
     /// <summary>Counts a click of a Twin button; its Tag says which.</summary>
     /// <param name="Sender">The button.</param>
     procedure TwinClick( Sender: TObject );
@@ -428,6 +436,32 @@ type
     ///   the first silently, and the first provider's UnregisterCommand then removed the second's command.
     /// </summary>
     [Test] procedure RegisterCommand_RefusesASecondProvider;
+    /// <summary>
+    ///   Under <c>readOnly</c> a command that acts is refused BEFORE it runs: the edit keeps its text, and a registered
+    ///   command left at the default access is refused too.  This is what lets a client be allowed to look and not act.
+    /// </summary>
+    [Test] procedure ReadOnly_RefusesACommandThatActs_BeforeItRuns;
+    /// <summary>Under <c>readOnly</c> the commands that read still answer: a built-in and one registered <c>acaRead</c>.</summary>
+    [Test] procedure ReadOnly_RunsTheCommandsThatRead;
+    /// <summary>
+    ///   <c>dialogs</c> reads when it lists and acts when it clicks: under <c>readOnly</c> the listing answers and a click
+    ///   is refused, and the button is not pressed.
+    /// </summary>
+    [Test] procedure ReadOnly_DialogsClick_IsRefused_ItsListAnswers;
+    /// <summary>
+    ///   A <c>readOnly</c> that is not a Boolean is a bad request, not False: read as False, <c>"yes"</c> would let the
+    ///   command act, the opposite of what was asked.
+    /// </summary>
+    [Test] procedure ReadOnly_NotABoolean_IsRefused;
+    /// <summary><c>commands</c> lists the built-ins and the registered commands, each with whether it only reads.</summary>
+    [Test] procedure Commands_ListsEveryCommand_WithItsAccess;
+    /// <summary>
+    ///   <c>check</c> reports exactly one finding of each kind on a form built with one of each, and none for the
+    ///   lookalikes: controls that only touch, an AutoSize label, the children of a hidden panel and of a scroll box.
+    /// </summary>
+    [Test] procedure Check_ReportsEachKind_AndNotTheLookalikes;
+    /// <summary><c>check</c> under one control reports only what is under it, and a sound container reports nothing.</summary>
+    [Test] procedure Check_UnderAControl_StaysUnderIt;
   end;
 
 implementation
@@ -448,7 +482,7 @@ const
   /// <summary>Name the test process registers under.</summary>
   APP_NAME        = 'gllAutomationServerTests';
   /// <summary>The wire-protocol version ping must report.</summary>
-  PROTOCOL_VERSION = '0.16';
+  PROTOCOL_VERSION = '0.17';
   /// <summary>Name of the test form, which the requests address.</summary>
   FORM_NAME       = 'AutoTestForm';
 
@@ -458,6 +492,10 @@ const
   CMD_WORKER      = 'test_registered_worker';
   /// <summary>A command whose handler raises EAutoError.</summary>
   CMD_FAIL        = 'test_registered_fail';
+  /// <summary>A command registered as one that only reads.</summary>
+  CMD_READ        = 'test_registered_read';
+  /// <summary>Name of the form the check tests read.</summary>
+  CHECK_FORM_NAME = 'AutoCheckForm';
   /// <summary>Registered under a built-in name, to prove it cannot take over.</summary>
   CMD_SHADOW      = 'ping';
   /// <summary>Marker the shadowing handler would return if it ever ran.</summary>
@@ -662,6 +700,12 @@ begin
       raise EAutoError.CreateCode( 'TestFailure', 'the handler refused' );
     end );
 
+  TAutomationServer.RegisterCommand( CMD_READ,
+    function( ARequest: TJSONObject ): TJSONValue
+    begin
+      Result := TJSONString.Create( 'read' );
+    end, actMainThread, acaRead );
+
   TAutomationServer.RegisterCommand( CMD_SHADOW,
     function( ARequest: TJSONObject ): TJSONValue
     begin
@@ -700,8 +744,9 @@ procedure TTestGllAutomationServer.TearDown;
 begin
 
   TAutomationServer.Stop;
-  for var sName in [ CMD_MAIN, CMD_WORKER, CMD_FAIL, CMD_SHADOW ] do
+  for var sName in [ CMD_MAIN, CMD_WORKER, CMD_FAIL, CMD_READ, CMD_SHADOW ] do
     TAutomationServer.UnregisterCommand( sName );
+  FreeAndNil( FCheckForm );
   FreeAndNil( FDocked );
   FreeAndNil( FDlgA );
   FreeAndNil( FDlgB );
@@ -2388,6 +2433,231 @@ begin
   finally
     oReply.Free;
   end;
+
+end;
+
+procedure TTestGllAutomationServer.ReadOnly_RefusesACommandThatActs_BeforeItRuns;
+begin
+
+  FEdit.Text := 'before';
+  Assert.AreEqual( 'NotReadOnly', SendFail( 'set',
+    Format( '{"form":"%s","name":"edtType","prop":"Text","value":"after","readOnly":true}', [ FORM_NAME ] ) ) );
+  Assert.AreEqual( 'before', FEdit.Text, 'a refused set still wrote the edit' );
+
+  //  Registered without an access, so it counts as acting: the safe default for a command nobody classified.
+  Assert.AreEqual( 'NotReadOnly', SendFail( CMD_MAIN, '{"readOnly":true}' ) );
+
+  //  screenshot reads, but with a path it can overwrite any .png the host can write.
+  var sShot := TPath.Combine( TPath.GetTempPath, Format( 'gllReadOnly-%d.png', [ GetCurrentProcessId ] ) );
+  Assert.AreEqual( 'NotReadOnly', SendFail( 'screenshot',
+    Format( '{"form":"%s","path":%s,"readOnly":true}', [ FORM_NAME, JsonText( sShot ) ] ) ) );
+  Assert.IsFalse( TFile.Exists( sShot ), 'a refused screenshot wrote its file' );
+
+  //  A name no table knows is refused before dispatch, so a built-in missing from the table fails closed.
+  Assert.AreEqual( 'UnknownCmd', SendFail( 'no_such_command', '{"readOnly":true}' ) );
+
+  //  The same set without readOnly does write, so the refusal above was the gate's and not a bad request.
+  var oReply := Send( 'set', Format( '{"form":"%s","name":"edtType","prop":"Text","value":"after"}', [ FORM_NAME ] ) );
+  try
+    Assert.IsTrue( oReply.GetValue<Boolean>( 'ok' ), oReply.ToJSON );
+    Assert.AreEqual( 'after', FEdit.Text );
+  finally
+    oReply.Free;
+  end;
+
+end;
+
+procedure TTestGllAutomationServer.ReadOnly_RunsTheCommandsThatRead;
+begin
+
+  FEdit.Text := 'seen';
+  var oGet := Send( 'get', Format( '{"form":"%s","name":"edtType","prop":"Text","readOnly":true}', [ FORM_NAME ] ) );
+  try
+    Assert.IsTrue( oGet.GetValue<Boolean>( 'ok' ), oGet.ToJSON );
+    Assert.AreEqual( 'seen', oGet.GetValue<string>( 'result.value' ), False, oGet.ToJSON );
+  finally
+    oGet.Free;
+  end;
+
+  var oRead := Send( CMD_READ, '{"readOnly":true}' );
+  try
+    Assert.IsTrue( oRead.GetValue<Boolean>( 'ok' ), oRead.ToJSON );
+    Assert.AreEqual( 'read', oRead.GetValue<string>( 'result' ), False, oRead.ToJSON );
+  finally
+    oRead.Free;
+  end;
+
+  //  readOnly:false is no restriction at all.
+  var oAct := Send( CMD_MAIN, '{"readOnly":false,"text":"acts"}' );
+  try
+    Assert.AreEqual( 'acts', oAct.GetValue<string>( 'result.echo', '' ), False, oAct.ToJSON );
+  finally
+    oAct.Free;
+  end;
+
+end;
+
+procedure TTestGllAutomationServer.ReadOnly_DialogsClick_IsRefused_ItsListAnswers;
+begin
+
+  BuildDialogs;
+  Assert.AreEqual( 'NotReadOnly', SendFail( 'dialogs', '{"button":"Count","readOnly":true}' ) );
+  Pump( 300 );
+  Assert.AreEqual( 0, FCountClicks, 'a refused dialogs click pressed the button' );
+
+  var oReply := Send( 'dialogs', '{"readOnly":true}' );
+  try
+    Assert.IsTrue( oReply.GetValue<Boolean>( 'ok' ), oReply.ToJSON );
+    Assert.IsTrue( oReply.FindValue( 'result.windows' ) is TJSONArray, oReply.ToJSON );
+  finally
+    oReply.Free;
+  end;
+
+end;
+
+procedure TTestGllAutomationServer.ReadOnly_NotABoolean_IsRefused;
+begin
+
+  FEdit.Text := 'kept';
+  Assert.AreEqual( 'BadRequest', SendFail( 'set',
+    Format( '{"form":"%s","name":"edtType","prop":"Text","value":"lost","readOnly":"yes"}', [ FORM_NAME ] ) ) );
+  Assert.AreEqual( 'kept', FEdit.Text, 'a set with a non-Boolean readOnly wrote the edit' );
+
+end;
+
+procedure TTestGllAutomationServer.Commands_ListsEveryCommand_WithItsAccess;
+begin
+
+  var oReply := Send( 'commands', '{"readOnly":true}' );
+  try
+    Assert.IsTrue( oReply.GetValue<Boolean>( 'ok' ), oReply.ToJSON );
+    var oSeen := TDictionary<string, string>.Create;
+    try
+      for var oItem in oReply.GetValue<TJSONArray>( 'result.commands' ) do
+        oSeen.Add( oItem.GetValue<string>( 'name' ),
+          Format( '%s/%s', [ BoolToStr( oItem.GetValue<Boolean>( 'builtIn' ), True ),
+          BoolToStr( oItem.GetValue<Boolean>( 'readOnly' ), True ) ] ) );
+      Assert.AreEqual( 'True/True', oSeen[ 'get' ] );
+      Assert.AreEqual( 'True/True', oSeen[ 'check' ] );
+      Assert.AreEqual( 'True/False', oSeen[ 'set' ] );
+      Assert.AreEqual( 'True/False', oSeen[ 'keys' ] );
+      Assert.AreEqual( 'False/True', oSeen[ CMD_READ ] );
+      Assert.AreEqual( 'False/False', oSeen[ CMD_MAIN ] );
+      //  CMD_SHADOW is registered as "ping", which the built-in answers: listed once, as the built-in.
+      Assert.AreEqual( 'True/True', oSeen[ CMD_SHADOW ] );
+    finally
+      oSeen.Free;
+    end;
+  finally
+    oReply.Free;
+  end;
+
+end;
+
+procedure TTestGllAutomationServer.BuildCheckForm;
+
+  function Place( AControl: TControl; const AName: string; AParent: TWinControl; ALeft, ATop, AWidth, AHeight: Integer ): TControl;
+  begin
+    AControl.Name := AName;
+    AControl.Parent := AParent;
+    AControl.SetBounds( ALeft, ATop, AWidth, AHeight );
+    Result := AControl;
+  end;
+
+begin
+
+  FCheckForm := TForm.CreateNew( nil );
+  FCheckForm.Name := CHECK_FORM_NAME;
+  FCheckForm.Left := -3000;
+  FCheckForm.Top := -3000;
+  FCheckForm.ClientWidth := 400;
+  FCheckForm.ClientHeight := 300;
+
+  //  Overlap: two buttons sharing (50..90, 20..35).
+  TButton( Place( TButton.Create( FCheckForm ), 'btnA', FCheckForm, 10, 10, 80, 25 ) ).Caption := 'A';
+  TButton( Place( TButton.Create( FCheckForm ), 'btnB', FCheckForm, 50, 20, 80, 25 ) ).Caption := 'B';
+  //  Lookalike: edges that only touch.
+  Place( TEdit.Create( FCheckForm ), 'edtTouchL', FCheckForm, 10, 100, 50, 21 );
+  Place( TEdit.Create( FCheckForm ), 'edtTouchR', FCheckForm, 60, 100, 50, 21 );
+  //  Outside: reaches 50 pixels beyond the client's right edge.
+  Place( TPanel.Create( FCheckForm ), 'pnlOut', FCheckForm, 350, 200, 100, 40 );
+  //  Zero size.
+  Place( TPanel.Create( FCheckForm ), 'pnlZero', FCheckForm, 10, 250, 0, 20 );
+  //  Clipped: a long caption in narrow controls of each measured kind.
+  TButton( Place( TButton.Create( FCheckForm ), 'btnClip', FCheckForm, 10, 150, 40, 25 ) ).Caption := 'A much longer caption';
+  var oLabel := TLabel.Create( FCheckForm );
+  oLabel.AutoSize := False;
+  TLabel( Place( oLabel, 'lblClip', FCheckForm, 200, 260, 10, 15 ) ).Caption := 'Wide label text';
+  TCheckBox( Place( TCheckBox.Create( FCheckForm ), 'chkClip', FCheckForm, 260, 260, 30, 17 ) ).Caption := 'Check me please';
+  //  Lookalike: an AutoSize label takes the width of its text.
+  TLabel( Place( TLabel.Create( FCheckForm ), 'lblAuto', FCheckForm, 200, 10, 5, 15 ) ).Caption := 'auto';
+  //  Lookalike: a hidden panel's children overlap, but are not on screen.
+  var oHidden := TPanel( Place( TPanel.Create( FCheckForm ), 'pnlHidden', FCheckForm, 200, 60, 100, 60 ) );
+  oHidden.Visible := False;
+  Place( TEdit.Create( FCheckForm ), 'edtHid1', oHidden, 0, 0, 50, 21 );
+  Place( TEdit.Create( FCheckForm ), 'edtHid2', oHidden, 20, 10, 50, 21 );
+  //  Lookalike: a scroll box scrolls to a child beyond its client area.
+  var oScroll := TScrollBox( Place( TScrollBox.Create( FCheckForm ), 'sbxScroll', FCheckForm, 200, 140, 100, 50 ) );
+  Place( TEdit.Create( FCheckForm ), 'edtScrolled', oScroll, 150, 0, 50, 21 );
+
+  FCheckForm.Show;
+
+end;
+
+function TTestGllAutomationServer.FindingKeys( AReply: TJSONObject ): string;
+begin
+
+  var oKeys := TList<string>.Create;
+  try
+    for var oItem in AReply.GetValue<TJSONArray>( 'result.findings' ) do
+      oKeys.Add( oItem.GetValue<string>( 'kind' ) + ':' + oItem.GetValue<string>( 'name' ) );
+    oKeys.Sort;
+    Result := string.Join( '|', oKeys.ToArray );
+  finally
+    oKeys.Free;
+  end;
+
+end;
+
+procedure TTestGllAutomationServer.Check_ReportsEachKind_AndNotTheLookalikes;
+begin
+
+  BuildCheckForm;
+  var oReply := Send( 'check', Format( '{"form":"%s","readOnly":true}', [ CHECK_FORM_NAME ] ) );
+  try
+    Assert.IsTrue( oReply.GetValue<Boolean>( 'ok' ), oReply.ToJSON );
+    Assert.AreEqual( 'clipped:btnClip|clipped:chkClip|clipped:lblClip|outside:pnlOut|overlap:btnA|zeroSize:pnlZero',
+      FindingKeys( oReply ), False, oReply.ToJSON );
+    Assert.IsFalse( oReply.GetValue<Boolean>( 'result.truncated' ), oReply.ToJSON );
+    for var oItem in oReply.GetValue<TJSONArray>( 'result.findings' ) do
+      if oItem.GetValue<string>( 'kind' ) = 'overlap' then
+        Assert.AreEqual( 'btnB', oItem.GetValue<string>( 'other' ), False, oReply.ToJSON )
+      else if oItem.GetValue<string>( 'kind' ) = 'outside' then
+        //  The form's own client width, which the style can make other than the 400 asked for.
+        Assert.AreEqual( FCheckForm.ClientWidth, oItem.GetValue<Integer>( 'clientWidth' ), oReply.ToJSON )
+      else if oItem.GetValue<string>( 'name' ) = 'btnClip' then
+        Assert.IsTrue( oItem.GetValue<Integer>( 'needed' ) > 40, oReply.ToJSON );
+  finally
+    oReply.Free;
+  end;
+
+end;
+
+procedure TTestGllAutomationServer.Check_UnderAControl_StaysUnderIt;
+begin
+
+  BuildCheckForm;
+  var oReply := Send( 'check', Format( '{"form":"%s","name":"sbxScroll"}', [ CHECK_FORM_NAME ] ) );
+  try
+    Assert.IsTrue( oReply.GetValue<Boolean>( 'ok' ), oReply.ToJSON );
+    Assert.AreEqual( 0, oReply.GetValue<Integer>( 'result.count' ), oReply.ToJSON );
+    Assert.AreEqual( 1, oReply.GetValue<Integer>( 'result.checked' ), oReply.ToJSON );
+    Assert.AreEqual( 'sbxScroll', oReply.GetValue<string>( 'result.name' ), False, oReply.ToJSON );
+  finally
+    oReply.Free;
+  end;
+
+  Assert.AreEqual( 'BadRequest', SendFail( 'check', Format( '{"form":"%s","name":"lblAuto"}', [ CHECK_FORM_NAME ] ) ) );
 
 end;
 

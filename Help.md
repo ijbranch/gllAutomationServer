@@ -105,9 +105,13 @@ Omitted = the form itself. Otherwise, in this order:
 
 ## Command reference
 
+**`readOnly` (0.17).**  Any request may carry `"readOnly":true`.  The server then runs only a command that reads and refuses any other with `NotReadOnly` before it runs, so a client can be allowed to look and not act (GxInspect's `QUERY`).  Reading: `ping`, `info`, `commands`, `tree`, `get`, `control_at`, `check`, `dialogs` (only the listing: with `button` or `buttonHwnd` it clicks, and is refused), `field_get`, `dataset`, `screenshot` (without `path`, which could overwrite a file); a registered command is reading when it was registered `acaRead`.  An unknown command is `UnknownCmd`, refused before dispatch, so a built-in missing from the table fails closed.  `readOnly` that is not a Boolean is `BadRequest`, never read as false.  `commands` lists which is which.
+
 | cmd | fields | result / effect |
 |---|---|---|
-| `ping` / `info` | — | `{ app, pid, version, package, exe, mainForm, server }`. `version` is the host exe's; `package` is the module holding this unit (this package's BPL inside the IDE, otherwise the exe again); `server` is the protocol version (`0.16`) |
+| `ping` / `info` | — | `{ app, pid, version, package, exe, mainForm, server }`. `version` is the host exe's; `package` is the module holding this unit (this package's BPL inside the IDE, otherwise the exe again); `server` is the protocol version (`0.17`) |
+| `commands` | — | (0.17) every command this server answers → `{ commands:[ { name, builtIn, readOnly, thread?, note? } ] }`: the built-ins first, then the registered ones by name (`thread` is `main` or `worker`). A registered name a built-in already answers is left out: it never runs |
+| `check` | `form?`, `name?` | (0.17) layout problems on a form, or under one windowed control of it (`name`) → `{ form, name, checked, count, truncated, findings:[ { kind, name, class, bounds:{left,top,width,height}, … } ], note }`. `kind`: `overlap` (two visible siblings share pixels; touching edges do not count; with `other`, `otherClass`, `otherBounds`), `outside` (reaches beyond its parent's client area; with `parent`, `clientWidth`, `clientHeight`; a scroll box's children are exempt, a form's are not), `clipped` (a label, button, check box or radio button whose caption is wider than the control; with `text`, `needed`; an AutoSize or WordWrap one is not measured), `zeroSize` (visible with no width or height). Only visible controls are looked at, and nothing inside a hidden container (an inactive tab page). At most 500 findings (`truncated`). `clipped` is an estimate (the text's width in the control's font plus a fixed margin, after GxInspect's `CHECK`): a style can draw with other margins, so confirm one on a screenshot.  An overlap can be meant (a bevel framing controls); a control named in `name` is checked even when hidden; a form showing a scroll bar is treated as a scroll box. Read only |
 | `close` | — | (0.14) closes the app through its own close path: `MainForm.Close` (so `OnCloseQuery` / `OnClose` run), started only once the reply `{ closing, mainForm }` has been written, so the reply is never lost to the exit; with no main form, `Application.Terminate`. A prompt such as "save changes?" can keep it open. Refused inside the IDE (`HostedInIde`), which `ide_quit` closes. Needed because a console host has no `TApplication` window to post `WM_CLOSE` to |
 | `tree` | `form?`, `deep?` | no form → `{ forms:[{name,class,visible}] }`; with form → `{ form, class, components:[{name,class,path?,props}] }` — the form's own components, plus with `deep:true` everything reachable (frame controls, docked controls). An unnamed component is listed under its synthetic name; `path` appears where the plain name is not what reaches it. Key published props: Caption/Text/Visible/Enabled/Checked/ItemIndex/bounds |
 | `get` | `form?`, `name?`, `prop` | `{ name, prop, value }`, plus `handler` for an assigned event — see *Addressing a property*. On `NoProp` the failure carries `error.data` = `{ properties:[{name,type,value \| nested}], total, truncated }` |
@@ -216,6 +220,7 @@ end;
 | `app_dataset` / `app_dataset_op` | `dataset` / `dataset_op` |
 | `app_screenshot` | `screenshot` (returns a Desktop PNG path to `Read`) |
 | `app_command` | any command, including registered ones (`tree_text`, `ide_*`, `debug_*` in the IDE) and `tree` with `deep` |
+| `app_query` | any command that only reads, sent with `readOnly:true` (so `check` and `commands` too); refused by the tool unless the server is 0.17 or later, since an older one ignores `readOnly` |
 
 `target` accepts an app name or PID, or is omitted when only one instance is running. They are GITLAKMCP's `app_*` tools (a private repository).
 
@@ -233,7 +238,8 @@ TAutomationServer = class
                                                     // a test waits for its prior count so late frees are not a leak
   // commands from outside this unit
   class procedure RegisterCommand( const AName: string; const AHandler: TAutomationCommand;
-    AThread: TAutomationCommandThread = actMainThread );
+    AThread: TAutomationCommandThread = actMainThread; AAccess: TAutomationCommandAccess = acaAct );
+  class function  IsReadOnlyRequest( ARequest: TJSONObject ): Boolean;   // 0.17: the request carries readOnly:true
   class procedure UnregisterCommand( const AName: string );
   // addressing, exactly as the built-ins do it - for a registered command's handler
   class function  ResolveForm( ARequest: TJSONObject ): TForm;
@@ -242,6 +248,7 @@ end;
 
 TAutomationCommand       = reference to function( ARequest: TJSONObject ): TJSONValue;
 TAutomationCommandThread = ( actMainThread, actWorkerThread );
+TAutomationCommandAccess = ( acaAct, acaRead );        // 0.17: acaRead runs under readOnly
 EAutoError               = class( Exception )   // CreateCode( Code, Msg ) / CreateCodeData( Code, Msg, Data )
 ```
 
@@ -261,8 +268,9 @@ TAutomationServer.RegisterCommand( 'myapp_state',
 - Names are matched without regard to case. A name already registered is **refused** (`EArgumentException`, since 0.13): replacing it let a second package take the name over silently, and the first package's `UnregisterCommand` then removed the second's command. Unregister first to replace one.
 - The handler returns the `result` value, and the server owns it. To fail, **raise `EAutoError`**: its `Code`, message and optional `Data` come back as `error`. Any other exception is `Internal`.
 - Register before `Start`, or at any time after: the registry is guarded.
+- **Say whether it only reads** (0.17): pass `acaRead` after the thread, and it runs under `readOnly` too.  Left out, it is `acaAct`, the safe default, and `readOnly` refuses it.  A handler registered `acaRead` that an argument can make act (an evaluation allowed to run code, say) checks `IsReadOnlyRequest` and raises `EAutoError` with the code `NotReadOnly`.
 - Address forms and components with `ResolveForm` / `ResolveComponent`, so a registered command understands paths, synthetic names and `Ambiguous` exactly as the built-ins do.
-- gllIdeAutomation registers 38 commands this way: `tree_text` and the ToolsAPI set (`ide_quit`, `ide_menu_click`, `ide_designer_show`, `debug_step`, ...).
+- gllIdeAutomation registers 39 commands this way: `tree_text` and the ToolsAPI set (`ide_quit`, `ide_menu_click`, `ide_designer_show`, `debug_step`, ...).
 - `RenderControl( resolve, maxWidth, fileStem )` (0.13) renders whatever control `resolve` returns exactly as `screenshot` renders a named one, for a target the built-in addressing cannot name. Call it from an `actWorkerThread` handler: it synchronises `resolve` onto the main thread and renders on the calling one (gllIdeAutomation's `ide_designer_screenshot` does this).
 
 ## Tests

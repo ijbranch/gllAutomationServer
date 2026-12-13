@@ -146,6 +146,17 @@ type
     /// </summary>
     actWorkerThread );
 
+  /// <summary>
+  ///   Whether a registered command only reads or also changes something.  A request that carries <c>"readOnly":true</c>
+  ///   runs only a command that reads, so a client can be allowed to look without being allowed to act (GxInspect's
+  ///   <c>RegisterReadCommand</c> and <c>QUERY</c>, 2026-12).
+  /// </summary>
+  TAutomationCommandAccess = (
+    /// <summary>Changes something: the host's state, its UI, the debugged process.  Refused under <c>readOnly</c>.</summary>
+    acaAct,
+    /// <summary>Only reads.  Runs under <c>readOnly</c>.</summary>
+    acaRead );
+
   /// <summary>A command added from outside this unit.</summary>
   /// <param name="ARequest">The whole parsed request; read arguments from it, never free it.</param>
   /// <returns>The <c>result</c> value; ownership passes to the server. Fail by raising <see cref="EAutoError"/>.</returns>
@@ -167,9 +178,22 @@ type
     /// <param name="AName">The command name, matched without regard to case.</param>
     /// <param name="AHandler">The handler.</param>
     /// <param name="AThread">The thread the handler is called on.</param>
+    /// <param name="AAccess">
+    ///   <c>acaRead</c> for a command that only reads, which then also runs under <c>readOnly</c>; the default,
+    ///   <c>acaAct</c>, is the safe one for a command that has not been classified.
+    /// </param>
     /// <exception cref="EArgumentException">An empty name, a nil handler, or a name already registered.</exception>
     class procedure RegisterCommand( const AName: string; const AHandler: TAutomationCommand;
-      AThread: TAutomationCommandThread = actMainThread );
+      AThread: TAutomationCommandThread = actMainThread; AAccess: TAutomationCommandAccess = acaAct );
+    /// <summary>
+    ///   True when the request carries <c>"readOnly":true</c>.  For a handler registered <c>acaRead</c> whose request can
+    ///   ask it to act after all (an evaluation allowed to call into the process, say): it refuses that under
+    ///   <c>readOnly</c> by raising <c>EAutoError</c> with the code <c>NotReadOnly</c>.
+    /// </summary>
+    /// <param name="ARequest">The request.</param>
+    /// <returns>True under <c>readOnly</c>.</returns>
+    /// <exception cref="EAutoError"><c>BadRequest</c> when <c>readOnly</c> is there but is not a Boolean.</exception>
+    class function IsReadOnlyRequest( ARequest: TJSONObject ): Boolean;
     /// <summary>Removes a registered command; unknown names are ignored.</summary>
     /// <param name="AName">The command name.</param>
     class procedure UnregisterCommand( const AName: string );
@@ -258,7 +282,7 @@ const
   /// <summary>Number of consecutive ports probed from <c>AUTOMATION_PORT_BASE</c> before the bind attempt is abandoned.</summary>
   AUTOMATION_PORT_SPAN = 200; // ports to try before giving up
   /// <summary>Wire-protocol/feature version reported by the <c>ping</c>/<c>info</c> command's <c>server</c> field; bump when commands change.</summary>
-  SERVER_VERSION    = '0.16'; // + control_at · 0.15: get reads events (handler names), @events · 0.14: screenshot path, the Client unit · 0.13: click_at, drop_files, dialogs hwnd/outcome/clickable/modal/texts · 0.12: screenshot name/form render, maxWidth · 0.11: reachable/synthetic/path names, dotted props · 0.10: keys · 0.9: registered commands · 0.8: click count/stoppedReason · set changed/previous
+  SERVER_VERSION    = '0.17'; // + readOnly, commands, check · 0.16: control_at · 0.15: get reads events (handler names), @events · 0.14: screenshot path, the Client unit · 0.13: click_at, drop_files, dialogs hwnd/outcome/clickable/modal/texts · 0.12: screenshot name/form render, maxWidth · 0.11: reachable/synthetic/path names, dotted props · 0.10: keys · 0.9: registered commands · 0.8: click count/stoppedReason · set changed/previous
   /// <summary>Upper bound on <c>click</c>'s <c>count</c> (a mistyped count must not lock the UI thread for minutes).</summary>
   CLICK_COUNT_MAX   = 1000;
   /// <summary>Upper bound on the property list returned with a <c>NoProp</c> failure; the reply is read by an agent, so it stays bounded.</summary>
@@ -368,6 +392,8 @@ type
     Handler: TAutomationCommand;
     /// <summary>The thread it is called on.</summary>
     Thread: TAutomationCommandThread;
+    /// <summary>Whether it only reads, and so runs under <c>readOnly</c>.</summary>
+    Access: TAutomationCommandAccess;
   end;
 
 var
@@ -4600,6 +4626,496 @@ begin
 
 end;
 
+{ ── 0.17: check (layout problems on a form) ──────────────────────────────── }
+
+const
+  /// <summary>The most findings one <c>check</c> reports; a form broken everywhere still answers in a bounded reply.</summary>
+  CHECK_FINDINGS_MAX = 500;
+  /// <summary>Room a push button's caption needs beyond its text: GxInspect's measured padding.</summary>
+  CHECK_BUTTON_PADDING = 16;
+  /// <summary>Room a label needs beyond its text.</summary>
+  CHECK_LABEL_PADDING = 2;
+  /// <summary>Gap between a check box's or radio button's box and its caption.</summary>
+  CHECK_BOX_GAP     = 6;
+
+type
+  /// <summary>
+  ///   Walks the visible controls under one control and records what <c>check</c> reports: siblings that overlap, a
+  ///   control that reaches beyond its parent's client area, a caption too wide for its control, and a visible control
+  ///   with no width or height.  After GxInspect's <c>CHECK</c> (svn r6253), which found layout problems at high DPI;
+  ///   unlike it, a hidden container's children are not looked at (an inactive tab page's controls are not on screen),
+  ///   touching edges are no overlap, and a scroll box's children may reach beyond it.
+  /// </summary>
+  TLayoutCheck = class
+  private
+    /// <summary>The form the names are given from.</summary>
+    FForm: TForm;
+    /// <summary>The name that addresses each reachable component, as <c>tree</c> and <c>control_at</c> give it.</summary>
+    FPaths: TDictionary<TComponent, string>;
+    /// <summary>Where the findings go; owned by the reply.</summary>
+    FFindings: TJSONArray;
+    /// <summary>Measures captions in each control's own font.</summary>
+    FMeasure: TBitmap;
+    /// <summary>How many controls were looked at.</summary>
+    FChecked: Integer;
+    /// <summary>True once a finding had to be left out at <c>CHECK_FINDINGS_MAX</c>.</summary>
+    FTruncated: Boolean;
+    /// <summary>The name that addresses a control on <c>FForm</c>.</summary>
+    /// <param name="ACtl">The control.</param>
+    /// <returns>Its path, or its class name when nothing reaches it from the form.</returns>
+    function NameOf( ACtl: TControl ): string;
+    /// <summary>Starts a finding about one control, or returns nil when the reply is full.</summary>
+    /// <param name="AKind">The finding's kind: <c>overlap</c>, <c>outside</c>, <c>clipped</c> or <c>zeroSize</c>.</param>
+    /// <param name="ACtl">The control.</param>
+    /// <returns>The finding, already in the reply; nil once <c>CHECK_FINDINGS_MAX</c> is reached.</returns>
+    function Add( const AKind: string; ACtl: TControl ): TJSONObject;
+    /// <summary>The width a caption needs, or 0 when the control's kind is not measured or it sizes itself.</summary>
+    /// <param name="ACtl">The control.</param>
+    /// <param name="AText">Receives the caption as shown, accelerator ampersands removed.</param>
+    /// <returns>The pixels the caption needs; 0 for none.</returns>
+    function NeededWidth( ACtl: TControl; out AText: string ): Integer;
+    /// <summary>Checks one container's visible children against each other and their parent, then each child's own.</summary>
+    /// <param name="AParent">The container.</param>
+    procedure Walk( AParent: TWinControl );
+  public
+    /// <summary>Prepares a walk of a form.</summary>
+    /// <param name="AForm">The form.</param>
+    /// <param name="AFindings">Where the findings go; not owned.</param>
+    constructor Create( AForm: TForm; AFindings: TJSONArray );
+    /// <summary>Frees the name table and the measuring bitmap.</summary>
+    destructor Destroy; override;
+    /// <summary>Checks everything under a control.</summary>
+    /// <param name="ARoot">The control, usually the form.</param>
+    procedure Run( ARoot: TWinControl );
+    /// <summary>How many controls were looked at.</summary>
+    property Checked: Integer read FChecked;
+    /// <summary>True when findings were left out.</summary>
+    property Truncated: Boolean read FTruncated;
+  end;
+
+/// <summary>A rectangle as JSON: <c>{ left, top, width, height }</c>, in its parent's client coordinates.</summary>
+/// <param name="ACtl">The control.</param>
+/// <returns>A new JSON object.</returns>
+function BoundsJSON( ACtl: TControl ): TJSONObject;
+begin
+
+  Result            := TJSONObject.Create;
+  Result.AddPair( 'left', TJSONNumber.Create( ACtl.Left ) );
+  Result.AddPair( 'top', TJSONNumber.Create( ACtl.Top ) );
+  Result.AddPair( 'width', TJSONNumber.Create( ACtl.Width ) );
+  Result.AddPair( 'height', TJSONNumber.Create( ACtl.Height ) );
+
+end;
+
+/// <summary>A caption as it is drawn: an accelerator's <c>&amp;</c> removed, a doubled one kept once.</summary>
+/// <param name="ACaption">The caption.</param>
+/// <returns>The text shown.</returns>
+function ShownCaption( const ACaption: string ): string;
+begin
+
+  Result            := '';
+  var i             := 1;
+  while i <= Length( ACaption ) do
+  begin
+    if ACaption[ i ] = '&' then
+    begin
+      Inc( i );
+      if ( i <= Length( ACaption ) ) and ( ACaption[ i ] = '&' ) then
+        Result      := Result + '&';
+      Continue;
+    end;
+    Result          := Result + ACaption[ i ];
+    Inc( i );
+  end;
+
+end;
+
+/// <summary>Reads a published Boolean property, for the ones a control class keeps protected until a descendant publishes them.</summary>
+/// <param name="AObj">The object.</param>
+/// <param name="AProp">The property's name.</param>
+/// <returns>Its value; False when the class does not publish it.</returns>
+function PublishedFlag( AObj: TObject; const AProp: string ): Boolean;
+begin
+
+  Result            := IsPublishedProp( AObj, AProp ) and ( GetOrdProp( AObj, AProp ) <> 0 );
+
+end;
+
+constructor TLayoutCheck.Create( AForm: TForm; AFindings: TJSONArray );
+begin
+
+  inherited Create;
+  FForm             := AForm;
+  FFindings         := AFindings;
+  FPaths            := TDictionary<TComponent, string>.Create;
+  FMeasure          := TBitmap.Create;
+  var aComps        := EnumReachable( AForm );
+  var aSynth        := SyntheticNames( aComps );
+  for var i := 0 to High( aComps ) do
+    FPaths.AddOrSetValue( aComps[ i ], CompPath( aComps[ i ], AForm, aSynth[ i ] ) );
+
+end;
+
+destructor TLayoutCheck.Destroy;
+begin
+
+  FMeasure.Free;
+  FPaths.Free;
+  inherited;
+
+end;
+
+function TLayoutCheck.NameOf( ACtl: TControl ): string;
+begin
+
+  if ACtl = FForm then Exit( '' );
+  if not FPaths.TryGetValue( ACtl, Result ) then
+    Result          := ACtl.ClassName;
+
+end;
+
+function TLayoutCheck.Add( const AKind: string; ACtl: TControl ): TJSONObject;
+begin
+
+  if FFindings.Count >= CHECK_FINDINGS_MAX then
+  begin
+    FTruncated      := True;
+    Exit( nil );
+  end;
+  Result            := TJSONObject.Create;
+  FFindings.AddElement( Result );
+  Result.AddPair( 'kind', AKind );
+  Result.AddPair( 'name', NameOf( ACtl ) );
+  Result.AddPair( 'class', ACtl.ClassName );
+  Result.AddPair( 'bounds', BoundsJSON( ACtl ) );
+
+end;
+
+function TLayoutCheck.NeededWidth( ACtl: TControl; out AText: string ): Integer;
+begin
+
+  AText             := '';
+  var iPadding: Integer;
+  if ACtl is TCustomLabel then
+  begin
+    //  An AutoSize label that does not wrap takes the width of its text, so it cannot be too narrow for it.
+    if PublishedFlag( ACtl, 'WordWrap' ) or PublishedFlag( ACtl, 'AutoSize' ) then Exit( 0 );
+    iPadding        := CHECK_LABEL_PADDING;
+  end
+  else if ACtl is TCustomButton then
+  begin
+    if PublishedFlag( ACtl, 'WordWrap' ) then Exit( 0 );
+    iPadding        := CHECK_BUTTON_PADDING;
+  end
+  else if ( ACtl is TCustomCheckBox ) or ( ACtl is TRadioButton ) then
+  begin
+    if PublishedFlag( ACtl, 'WordWrap' ) then Exit( 0 );
+    iPadding        := GetSystemMetrics( SM_CXMENUCHECK ) + CHECK_BOX_GAP;
+  end
+  else
+    Exit( 0 );
+
+  var bCut: Boolean;
+  AText             := ShownCaption( ControlText( ACtl, bCut ) );
+  if AText = '' then Exit( 0 );
+
+  if IsPublishedProp( ACtl, 'Font' ) and ( GetObjectProp( ACtl, 'Font' ) is TFont ) then
+    FMeasure.Canvas.Font.Assign( TFont( GetObjectProp( ACtl, 'Font' ) ) );
+
+  //  The widest line: a caption can hold line breaks.
+  Result            := 0;
+  for var sLine in AText.Split( [ sLineBreak, #13, #10 ] ) do
+    Result          := Max( Result, FMeasure.Canvas.TextWidth( sLine ) );
+  Inc( Result, iPadding );
+
+end;
+
+procedure TLayoutCheck.Walk( AParent: TWinControl );
+begin
+
+  var oShown        := TList<TControl>.Create;
+  try
+    for var i := 0 to AParent.ControlCount - 1 do
+      if AParent.Controls[ i ].Visible then
+        oShown.Add( AParent.Controls[ i ] );
+
+    //  A scroll box scrolls to what lies beyond its client area, and so does a form showing a scroll bar (a scrolled one
+    //  gives its controls negative positions); a form without one is reported, since its controls cannot be reached.
+    var bScrolls    := False;
+    if AParent is TScrollingWinControl then
+      bScrolls      := not ( AParent is TCustomForm ) or TScrollingWinControl( AParent ).HorzScrollBar.IsScrollBarVisible or
+        TScrollingWinControl( AParent ).VertScrollBar.IsScrollBarVisible;
+    var rClient     := AParent.ClientRect;
+
+    for var i := 0 to oShown.Count - 1 do
+    begin
+      var oCtl      := oShown[ i ];
+      Inc( FChecked );
+      var rCtl      := oCtl.BoundsRect;
+
+      for var j := i + 1 to oShown.Count - 1 do
+      begin
+        var rCommon: TRect;
+        //  IntersectRect answers False for rectangles that only touch, which TRect.IntersectsWith would count.
+        if IntersectRect( rCommon, rCtl, oShown[ j ].BoundsRect ) then
+        begin
+          var oFind := Add( 'overlap', oCtl );
+          if oFind = nil then Continue;
+          oFind.AddPair( 'other', NameOf( oShown[ j ] ) );
+          oFind.AddPair( 'otherClass', oShown[ j ].ClassName );
+          oFind.AddPair( 'otherBounds', BoundsJSON( oShown[ j ] ) );
+        end;
+      end;
+
+      if not bScrolls and ( ( rCtl.Left < 0 ) or ( rCtl.Top < 0 ) or ( rCtl.Right > rClient.Right ) or
+        ( rCtl.Bottom > rClient.Bottom ) ) then
+      begin
+        var oFind   := Add( 'outside', oCtl );
+        if oFind <> nil then
+        begin
+          oFind.AddPair( 'parent', NameOf( AParent ) );
+          oFind.AddPair( 'clientWidth', TJSONNumber.Create( rClient.Width ) );
+          oFind.AddPair( 'clientHeight', TJSONNumber.Create( rClient.Height ) );
+        end;
+      end;
+
+      if ( oCtl.Width = 0 ) or ( oCtl.Height = 0 ) then
+        Add( 'zeroSize', oCtl )
+      else
+      begin
+        var sText: string;
+        var iNeeded := NeededWidth( oCtl, sText );
+        if iNeeded > oCtl.Width then
+        begin
+          var oFind := Add( 'clipped', oCtl );
+          if oFind <> nil then
+          begin
+            oFind.AddPair( 'text', sText );
+            oFind.AddPair( 'needed', TJSONNumber.Create( iNeeded ) );
+          end;
+        end;
+      end;
+    end;
+
+    for var oCtl in oShown do
+      if oCtl is TWinControl then
+        Walk( TWinControl( oCtl ) );
+  finally
+    oShown.Free;
+  end;
+
+end;
+
+procedure TLayoutCheck.Run( ARoot: TWinControl );
+begin
+
+  Walk( ARoot );
+
+end;
+
+/// <summary>
+///   <c>check</c> command: layout problems on a form, or under one control of it - siblings that overlap, a control
+///   reaching beyond its parent's client area, a caption wider than its label, button or check box, and a visible
+///   control with no width or height.  Read only.
+/// </summary>
+/// <param name="AReq">The request: <c>form?</c>, <c>name?</c> (a windowed control to check under; the form by default).</param>
+/// <returns>
+///   <c>{ form, name, checked, count, truncated, findings:[ { kind, name, class, bounds, … } ], note }</c>; <c>kind</c> is
+///   <c>overlap</c> (with <c>other</c>, <c>otherClass</c>, <c>otherBounds</c>), <c>outside</c> (<c>parent</c>,
+///   <c>clientWidth</c>, <c>clientHeight</c>), <c>clipped</c> (<c>text</c>, <c>needed</c>) or <c>zeroSize</c>.
+/// </returns>
+/// <exception cref="EAutoError"><c>NoForm</c> / <c>NoComp</c> / <c>Ambiguous</c> as for <c>get</c>; <c>BadRequest</c> when
+///  <c>name</c> is no windowed control.</exception>
+function AutoCmdCheck( AReq: TJSONObject ): TJSONValue;
+begin
+
+  var oForm         := AutoResolveForm( AReq );
+  var oRoot: TWinControl := oForm;
+  if AReq.GetValue<string>( 'name', '' ) <> '' then
+  begin
+    var oComp       := AutoResolveComp( AReq, oForm );
+    if oComp is not TWinControl then
+      raise EAutoError.CreateCode( 'BadRequest', Format( '%s is a %s, which has no controls of its own to check',
+        [ AReq.GetValue<string>( 'name', '' ), oComp.ClassName ] ) );
+    oRoot           := TWinControl( oComp );
+  end;
+
+  //  Parented before filling, for the reason given in AutoCmdTree.
+  var oRes          := TJSONObject.Create;
+  try
+    oRes.AddPair( 'form', oForm.Name );
+    //  Owned by the reply at once, so an exception in what follows cannot leak it.
+    var oFindings   := TJSONArray.Create;
+    oRes.AddPair( 'findings', oFindings );
+    var oCheck      := TLayoutCheck.Create( oForm, oFindings );
+    try
+      oRes.AddPair( 'name', oCheck.NameOf( oRoot ) );
+      oCheck.Run( oRoot );
+      oRes.AddPair( 'checked', TJSONNumber.Create( oCheck.Checked ) );
+      oRes.AddPair( 'count', TJSONNumber.Create( oFindings.Count ) );
+      oRes.AddPair( 'truncated', TJSONBool.Create( oCheck.Truncated ) );
+    finally
+      oCheck.Free;
+    end;
+    oRes.AddPair( 'note', 'clipped is estimated from the text width in the control''s font plus a fixed margin; ' +
+      'a style can draw with other margins, so check a clipped finding on a screenshot.  An overlap can be meant ' +
+      '(a bevel or shape framing controls).  A control named in "name" is checked even when it is hidden' );
+  except
+    oRes.Free;
+    raise;
+  end;
+  Result            := oRes;
+
+end;
+
+{ ── 0.17: readOnly and commands ──────────────────────────────────────────── }
+
+type
+  /// <summary>A built-in command and whether it only reads.</summary>
+  TBuiltInCommand = record
+    /// <summary>The command's name.</summary>
+    Name: string;
+    /// <summary>
+    ///   <c>acaRead</c> when it only reads.  <c>dialogs</c> reads when it is asked for the list, and acts when it is asked
+    ///   to click (<c>button</c> or <c>buttonHwnd</c>), which <c>readOnly</c> then refuses.
+    /// </summary>
+    Access: TAutomationCommandAccess;
+  end;
+
+const
+  /// <summary>Every built-in command, in the order <c>commands</c> lists them.</summary>
+  BUILTIN_COMMANDS  : array[ 0..19 ] of TBuiltInCommand = (
+    ( Name: 'ping';       Access: acaRead ),
+    ( Name: 'info';       Access: acaRead ),
+    ( Name: 'commands';   Access: acaRead ),
+    ( Name: 'tree';       Access: acaRead ),
+    ( Name: 'get';        Access: acaRead ),
+    ( Name: 'control_at'; Access: acaRead ),
+    ( Name: 'check';      Access: acaRead ),
+    ( Name: 'dialogs';    Access: acaRead ),
+    ( Name: 'field_get';  Access: acaRead ),
+    ( Name: 'dataset';    Access: acaRead ),
+    ( Name: 'screenshot'; Access: acaRead ),
+    ( Name: 'set';        Access: acaAct ),
+    ( Name: 'click';      Access: acaAct ),
+    ( Name: 'click_at';   Access: acaAct ),
+    ( Name: 'drop_files'; Access: acaAct ),
+    ( Name: 'action';     Access: acaAct ),
+    ( Name: 'keys';       Access: acaAct ),
+    ( Name: 'field_set';  Access: acaAct ),
+    ( Name: 'dataset_op'; Access: acaAct ),
+    ( Name: 'close';      Access: acaAct ) );
+
+/// <summary>Finds a built-in command.</summary>
+/// <param name="ACmd">The name the request gave, in any case.</param>
+/// <param name="AAccess">Receives whether it only reads.</param>
+/// <returns>True when it is built in.</returns>
+function FindBuiltIn( const ACmd: string; out AAccess: TAutomationCommandAccess ): Boolean;
+begin
+
+  for var rCmd in BUILTIN_COMMANDS do
+    if SameText( rCmd.Name, ACmd ) then
+    begin
+      AAccess       := rCmd.Access;
+      Exit( True );
+    end;
+  AAccess           := acaAct;
+  Result            := False;
+
+end;
+
+/// <summary>
+///   Refuses, under <c>readOnly</c>, a command that acts.  A name neither table knows is refused as <c>UnknownCmd</c> here,
+///   before the dispatcher could run it: a built-in added to the dispatcher but left out of <c>BUILTIN_COMMANDS</c> then
+///   fails closed under <c>readOnly</c> instead of running ungated (review, 2026-12-14).
+/// </summary>
+/// <param name="ACmd">The command.</param>
+/// <param name="AReq">The request, for the arguments that make <c>dialogs</c> click or <c>screenshot</c> write anywhere.</param>
+/// <exception cref="EAutoError"><c>NotReadOnly</c> for a command that acts; <c>UnknownCmd</c> for a name not known.</exception>
+procedure RequireReadOnlyCommand( const ACmd: string; AReq: TJSONObject );
+begin
+
+  var eAccess: TAutomationCommandAccess;
+  var rRegistered: TRegisteredCommand;
+  if FindBuiltIn( ACmd, eAccess ) then
+  begin
+    if ( eAccess = acaRead ) and SameText( ACmd, 'dialogs' ) and
+      ( ( AReq.GetValue( 'button' ) <> nil ) or ( AReq.GetValue( 'buttonHwnd' ) <> nil ) ) then
+      raise EAutoError.CreateCode( 'NotReadOnly', 'dialogs clicks a button when it is given button or buttonHwnd, ' +
+        'which a readOnly request may not do' );
+    //  A path would let a read overwrite any .png the host can write (review, 2026-12-14); the Desktop name is a new file.
+    if ( eAccess = acaRead ) and SameText( ACmd, 'screenshot' ) and ( AReq.GetValue( 'path' ) <> nil ) then
+      raise EAutoError.CreateCode( 'NotReadOnly', 'screenshot with a path can overwrite a file, which a readOnly ' +
+        'request may not do; leave path out for a new file on the Desktop' );
+  end
+  else if FindRegisteredCommand( ACmd, rRegistered ) then
+    eAccess         := rRegistered.Access
+  else
+    raise EAutoError.CreateCode( 'UnknownCmd', 'Unknown command: ' + ACmd );
+
+  if eAccess <> acaRead then
+    raise EAutoError.CreateCode( 'NotReadOnly', Format( '%s changes something, which a readOnly request may not do', [ ACmd ] ) );
+
+end;
+
+/// <summary><c>commands</c> command: every command this server answers, and whether each only reads.</summary>
+/// <param name="AReq">The request (no arguments).</param>
+/// <returns><c>{ commands:[ { name, builtIn, readOnly, thread? } ] }</c>: built-ins first, then registered ones by name.</returns>
+function AutoCmdCommands( AReq: TJSONObject ): TJSONValue;
+begin
+
+  var oRes          := TJSONObject.Create;
+  try
+    var oList       := TJSONArray.Create;
+    oRes.AddPair( 'commands', oList );
+    for var rCmd in BUILTIN_COMMANDS do
+    begin
+      var oCmd      := TJSONObject.Create;
+      oList.AddElement( oCmd );
+      oCmd.AddPair( 'name', rCmd.Name );
+      oCmd.AddPair( 'builtIn', TJSONBool.Create( True ) );
+      oCmd.AddPair( 'readOnly', TJSONBool.Create( rCmd.Access = acaRead ) );
+      if SameText( rCmd.Name, 'dialogs' ) then
+        oCmd.AddPair( 'note', 'acts, and is refused under readOnly, when given button or buttonHwnd' )
+      else if SameText( rCmd.Name, 'screenshot' ) then
+        oCmd.AddPair( 'note', 'refused under readOnly when given path, which can overwrite a file' );
+    end;
+
+    var aNames: TArray<string>;
+    var aRegistered: TArray<TRegisteredCommand>;
+    if GCommands <> nil then
+    begin
+      System.TMonitor.Enter( GCommands );
+      try
+        aNames      := GCommands.Keys.ToArray;
+        TArray.Sort<string>( aNames );
+        SetLength( aRegistered, Length( aNames ) );
+        for var i := 0 to High( aNames ) do
+          aRegistered[ i ] := GCommands[ aNames[ i ] ];
+      finally
+        System.TMonitor.Exit( GCommands );
+      end;
+    end;
+    for var i := 0 to High( aNames ) do
+    begin
+      //  A registered name a built-in already answers never runs, so it is no command of this server.
+      var eBuiltIn: TAutomationCommandAccess;
+      if FindBuiltIn( aNames[ i ], eBuiltIn ) then Continue;
+      var oCmd      := TJSONObject.Create;
+      oList.AddElement( oCmd );
+      oCmd.AddPair( 'name', aNames[ i ] );
+      oCmd.AddPair( 'builtIn', TJSONBool.Create( False ) );
+      oCmd.AddPair( 'readOnly', TJSONBool.Create( aRegistered[ i ].Access = acaRead ) );
+      oCmd.AddPair( 'thread', if aRegistered[ i ].Thread = actWorkerThread then 'worker' else 'main' );
+    end;
+  except
+    oRes.Free;
+    raise;
+  end;
+  Result            := oRes;
+
+end;
+
 function TServerImpl.ExecuteCommand( AReq: TJSONObject ): TJSONObject;
 begin
 
@@ -4620,6 +5136,11 @@ begin
 
   var rRegistered: TRegisteredCommand;
   try
+    //  0.17: checked before anything runs, by the server and not the client, so a client limited to reading cannot be
+    //  talked into acting by a command it does not know.
+    if TAutomationServer.IsReadOnlyRequest( AReq ) then
+      RequireReadOnlyCommand( sCmd, AReq );
+
     if SameText( sCmd, 'ping' ) or SameText( sCmd, 'info' ) then
     begin
 
@@ -4751,6 +5272,18 @@ begin
       Result.AddPair( 'ok', TJSONBool.Create( True ) );
       Result.AddPair( 'result', oOut );
     end
+    else if SameText( sCmd, 'check' ) then
+    begin
+      var oOut      := AutoCmdCheck( AReq );
+      Result.AddPair( 'ok', TJSONBool.Create( True ) );
+      Result.AddPair( 'result', oOut );
+    end
+    else if SameText( sCmd, 'commands' ) then
+    begin
+      var oOut      := AutoCmdCommands( AReq );
+      Result.AddPair( 'ok', TJSONBool.Create( True ) );
+      Result.AddPair( 'result', oOut );
+    end
     else if FindRegisteredCommand( sCmd, rRegistered ) then
     begin
       //  a command added through TAutomationServer.RegisterCommand. HandleLine has already
@@ -4871,8 +5404,20 @@ begin
 
 end;
 
+class function TAutomationServer.IsReadOnlyRequest( ARequest: TJSONObject ): Boolean;
+begin
+
+  //  Strict: "readOnly":"yes" read as False would let the command act, the opposite of what was asked.
+  var oValue        := ARequest.GetValue( 'readOnly' );
+  if oValue = nil then Exit( False );
+  if oValue is not TJSONBool then
+    raise EAutoError.CreateCode( 'BadRequest', '"readOnly" is true or false' );
+  Result            := TJSONBool( oValue ).AsBoolean;
+
+end;
+
 class procedure TAutomationServer.RegisterCommand( const AName: string; const AHandler: TAutomationCommand;
-  AThread: TAutomationCommandThread );
+  AThread: TAutomationCommandThread; AAccess: TAutomationCommandAccess );
 begin
 
   if Trim( AName ) = '' then
@@ -4883,6 +5428,7 @@ begin
   var rCommand: TRegisteredCommand;
   rCommand.Handler  := AHandler;
   rCommand.Thread   := AThread;
+  rCommand.Access   := AAccess;
 
   var oTable        := CommandTable;
   System.TMonitor.Enter( oTable );

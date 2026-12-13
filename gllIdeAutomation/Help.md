@@ -10,7 +10,7 @@ It targets **Delphi 13 / RAD Studio 37.0** only, VCL, **Win32 + Win64**: the uni
 with a `{$MESSAGE FATAL}` below `CompilerVersion 37.0` (until 2026-10-13 they carried a 10.3 Rio floor
 and a `{$LIBSUFFIX}` ladder, from when the package was public). Proprietary, in-house.
 
-This file is the **lookup** document for what this package adds: the gate, the 38 commands it
+This file is the **lookup** document for what this package adds: the gate, the 39 commands it
 registers, their error codes, and the IDE-specific failures with their exact text. The automation
 server itself (transport, discovery, addressing, the built-in commands and their error codes,
 threading, `keys`) is the runtime package `gllAutomationServerPkg` (unit `gllAutomationServer`), documented in
@@ -38,7 +38,7 @@ The server is its own package, at the root of this repository (unit
 |---|---|
 | `TAutomationServer.Start( const AAppName: string; ADisableIdleTimers: Boolean = True )` | Called by the starter as `Start( APP_NAME, False )`. `False` leaves the IDE's idle timers alone: they belong to its plug-ins. |
 | `TAutomationServer.Stop` | Called by the starter's `finalization`; removes the discovery file. |
-| `TAutomationServer.RegisterCommand` / `UnregisterCommand` | The 38 commands of `gllIdeAutomation.IdeCommands`. Built-in commands are matched first, so a registered name can never shadow one. |
+| `TAutomationServer.RegisterCommand` / `UnregisterCommand` | The 39 commands of `gllIdeAutomation.IdeCommands`. Built-in commands are matched first, so a registered name can never shadow one. |
 | `TAutomationServer.ResolveForm( ARequest: TJSONObject ): TForm` / `ResolveComponent( ARequest: TJSONObject; AForm: TForm ): TComponent` | `tree_text` resolves `form` and `name` exactly as the built-ins do, so it takes dotted paths and synthetic names and answers `NoForm` / `NoComp` / `Ambiguous` the same way. |
 | `TAutomationServer.RenderControl( AResolve, AMaxWidth, AFileStem )` (0.13) | `ide_designer_screenshot` renders the designed form, which the built-in addressing cannot name, exactly as `screenshot` renders a named control. |
 | `EAutoError` | How a registered command fails with a code of its own. |
@@ -94,9 +94,11 @@ stopped, and they wait on the worker thread, not the VCL thread.
 
 ### Registered commands
 
-`src\gllIdeAutomation.IdeCommands.pas` registers 38 commands through
-`TAutomationServer.RegisterCommand`: `tree_text` and the 37 ToolsAPI commands. `COMMAND_NAMES`
+`src\gllIdeAutomation.IdeCommands.pas` registers 39 commands through
+`TAutomationServer.RegisterCommand`: `tree_text` and the 38 ToolsAPI commands. `COMMAND_NAMES`
 lists them, `tree_text` first. To a caller they are no different from built-ins.
+
+**Which only read (server 0.17).** 16 are registered `acaRead`, so they run under `"readOnly":true` (GITLAKMCP's `app_query`): `tree_text`, `ide_modified`, `ide_menu`, `ide_modules`, `ide_projects`, `ide_actions`, `ide_designer_selection`, `ide_designer_screenshot`, `debug_state`, `debug_threads`, `debug_stack`, `debug_registers`, `debug_memory`, `debug_disasm`, `debug_eval` and `debug_breakpoints`.  `debug_eval` with `sideEffects:true` can run code in the process, and an expression holding `:=` assigns (whether the evaluator refuses that with side effects off is not proved), so under `readOnly` both are refused with `NotReadOnly`.  `ide_menu` under `readOnly` clicks no submenu to fill it (a click flips an AutoCheck item and can run a linked action), so a submenu the IDE fills only when opened lists what it held before.  Every other command acts and is refused under `readOnly`.  The server's `commands` lists them with their flags.
 
 #### `tree_text`
 
@@ -152,9 +154,10 @@ matching) live in `gllIdeAutomation.Rules`, which needs no IDE and is tested by 
 | `debug_memory` | `address`, `count?` | `{ address, requested, read, hex, stoppedAt?, reason? }`. `address` is a number, `$hex` or `0xhex`; `count` defaults to 64, at most 4096. Read a page at a time, so a range running into unreadable memory returns what it could |
 | `debug_eval` | `expr`, `thread?`, `sideEffects?` (boolean, default false: nothing may run in the process) | `{ expr, result, canModify, address, size, value?, cut? }` - the IDE's own evaluator, so `result` is what the IDE shows. When `result` is a string literal, `value` is its characters (escapes such as `#13#10` or `#$D#$A` resolved, doubled quotes undoubled, line breaks and `#0` kept) and `cut` is true when the evaluator cut it with `...` (after 1024 characters in the 64-bit IDE, about 4096 in the 32-bit IDE), which `value` then leaves off. In the 64-bit IDE `address` is always 0 and no cast gives a string's address; `Length(s)` and `Copy(s, i, n)` (n under 1024) evaluate with nothing allowed to run, so a long string is read in chunks |
 | `debug_disasm` | `address?`, `count?`, `thread?` | `{ address, thread, bits, count, instructions:[ { address, size, text, current, label?, source?:{ file, line, text } } ], notes, stoppedAt?, reason? }` - what the CPU window shows, in the IDE's own notation, from the instruction pointer unless `address` (as for `debug_memory`) is given; `count` defaults to 20, at most 1000. Needs a CPU window opened once (`ide_action DebugCPUCommand`) |
-| `debug_breakpoints` | - | `{ breakpoints:[ breakpoint ] }` - source breakpoints, each as `debug_breakpoint_set` returns it |
+| `debug_breakpoints` | - | `{ breakpoints:[ breakpoint ], addressBreakpoints:[ { address, access, dataExpr, module, enabled, condition, passCount, curPassCount, group, doBreak } ] }` - source breakpoints, each as `debug_breakpoint_set` returns it; and address breakpoints (data breakpoints among them: `access` `write`), `address` being where each is in the current process (`$0` where it is not valid there) |
 | `debug_breakpoint_set` | `file`, `line`, `enabled?`, `condition?`, `passCount?`, `group?`, `doBreak?`, `logMessage?`, `evalExpression?`, `logResult?`, `enableGroup?`, `disableGroup?`, `handleExceptions?`, `ignoreExceptions?`, `stackFramesToLog?`, `threadCondition?` | `{ file, line, enabled, condition, passCount, curPassCount, group, doBreak, logMessage, evalExpression, logResult, enableGroup, disableGroup, handleExceptions, ignoreExceptions, stackFramesToLog, threadCondition, validHere?, note? }`. Updates the one already on that line rather than adding a second; an argument left out leaves that property alone - `enabled` too, so changing the condition of a disabled breakpoint leaves it disabled; all are checked before anything is created. A NEW breakpoint is enabled unless `enabled:false`. `validHere` (while debugging) says whether the line has code; a line without code is only rejected once the process runs, which `note` says |
-| `debug_breakpoint_delete` | `file`, `line` | `{ deleted:true, file, line }` |
+| `debug_breakpoint_delete` | `file`, `line`, or `address` | `{ deleted:true, file, line }`, or with `address` (as `debug_breakpoints` lists it) the address breakpoint there: `{ deleted:true, address }`.  Address `$0` (what a breakpoint not valid in the current process reports) is `BadRequest`, and several breakpoints at one address `Ambiguous`: delete those in the Breakpoint List |
+| `debug_breakpoint_data` | `address`, `length?` | A data breakpoint: the process stops once it has WRITTEN to those bytes. `address` as for `debug_memory`; `length` 1, 2, 4 or 8 (default 4), the sizes one debug register watches, anything else `BadRequest`. The process must be stopped. Answers as an `addressBreakpoints` entry, plus `length`. Set through `IOTADebuggerServices.NewAddressBreakpoint( ..., atWrite, process )`, not by driving the Add Data Breakpoint dialog as GxInspect's `BREAKDATA` does (that was for Delphi 2007, whose API returns nil). Writes only: GxInspect measured a breakpoint on reading wedging the Delphi 13 debugger (its tickets #22, #39). `BreakpointFailed` when the debugger sets none |
 
 **The debugger commands act on the debugger's CURRENT process, and that follows the ACTIVE
 PROJECT.** Make another project active while a process is stopped and the process is still there
@@ -215,7 +218,7 @@ the main thread themselves. Which built-ins run on the worker thread (`dialogs`,
 Every failure returns `{ id, ok:false, error:{ code, message } }` with a stable `code`. The
 envelope and built-in codes (`Unauthorised`, `UnknownCmd`, `RequestTooLong`, `Internal`, `NoProp`,
 `Ambiguous`, `NotObject`, `NilObject`, `NotScalar`, `ReadOnlyProp`, the `click` / `keys` / dataset
-codes and the rest) are listed in [`../Help.md`](../Help.md). The codes the 38 registered
+codes and the rest) are listed in [`../Help.md`](../Help.md). The codes the 39 registered
 commands raise, from their `EAutoError.CreateCode` / `CreateCodeData` sites:
 
 | Code | Raised when |
@@ -286,7 +289,7 @@ nothing to merge from and no divergence to justify.
   own copy; that copy is gone, and with it any need to keep two copies in step.
 - **What is here is what only the IDE needs:** the gate (`gllIdeAutomation.Starter`), `tree_text`
   (the reader in `gllIdeAutomation.TreeText`, the `CmdTreeText` handler in
-  `gllIdeAutomation.IdeCommands`) and the 37 ToolsAPI commands (`gllIdeAutomation.IdeCommands`). All 38 reach the server only through
+  `gllIdeAutomation.IdeCommands`) and the 38 ToolsAPI commands (`gllIdeAutomation.IdeCommands`). All 39 reach the server only through
   `TAutomationServer.RegisterCommand`, and `tree_text` resolves its target through the server's
   public `ResolveForm` / `ResolveComponent`, so its wire behaviour is that of a built-in.
 - **`tree_text` lives here** because no application we ship carries a virtual tree. The technique

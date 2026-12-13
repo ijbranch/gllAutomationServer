@@ -59,6 +59,8 @@ Read what is on screen, then act on it:
 | Read or edit data | `dataset`, `field_get`, `field_set`, `dataset_op` |
 | See it | `screenshot` — `name` or `form` renders just that, correct even when covered; `maxWidth` scales; `path` ( `X:\...\x.png` ) instead of the Desktop |
 | Close it | `close` — through its own `MainForm.Close`, so `OnCloseQuery` runs |
+| Find layout problems on a form | `check` — overlapping controls, captions too wide for their control, controls reaching outside their parent, controls with no size |
+| Only look, never change anything | add `readOnly:true` to any request: a command that would change something is refused before it runs; `commands` lists which commands only read.  A screenshot is then always a new file on the Desktop (a chosen file name could overwrite one), and the IDE's menu listing does not open submenus to fill them |
 
 ### Naming a component
 
@@ -100,7 +102,8 @@ TAutomationServer.RegisterCommand( 'myapp_jobs',
 ```
 
 Raise `EAutoError.CreateCode( 'MyCode', 'message' )` to fail with a code of your own. Use
-`actWorkerThread` for a handler that has to wait for the main thread to do something.
+`actWorkerThread` for a handler that has to wait for the main thread to do something.  Pass `acaRead` after the
+thread for a command that only reads, so a `readOnly` request may run it too.
 
 ## 5. Troubleshooting
 

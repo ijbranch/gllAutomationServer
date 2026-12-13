@@ -108,7 +108,7 @@ const
   WAIT_END_STATES     = STOPPED_STATES + [ psTerminated, psNoProcess ];
 
   /// <summary>Every command this unit registers, so that unregistering cannot miss one.</summary>
-  COMMAND_NAMES: array[ 0..37 ] of string = (
+  COMMAND_NAMES: array[ 0..38 ] of string = (
     'tree_text', 'ide_modified', 'ide_quit', 'ide_menu', 'ide_menu_click',
     'ide_open_file', 'ide_modules', 'ide_close_module', 'ide_save', 'ide_projects', 'ide_set_project',
     'ide_actions', 'ide_action',
@@ -117,7 +117,7 @@ const
     'debug_state', 'debug_attach', 'debug_detach', 'debug_pause', 'debug_run', 'debug_step',
     'debug_run_to', 'debug_terminate', 'debug_threads', 'debug_set_thread', 'debug_stack',
     'debug_registers', 'debug_memory', 'debug_disasm', 'debug_eval', 'debug_breakpoints', 'debug_breakpoint_set',
-    'debug_breakpoint_delete' );
+    'debug_breakpoint_delete', 'debug_breakpoint_data' );
 
 type
   /// <summary>
@@ -663,6 +663,10 @@ begin
 
 end;
 
+var
+  /// <summary>True while <c>ide_menu</c> answers a <c>readOnly</c> request: <see cref="FillSubmenu"/> then clicks nothing.</summary>
+  GMenuReadOnly: Boolean = False;
+
 /// <summary>
 ///   Brings a submenu up to date the way opening it would: it is clicked when it already has items
 ///   (the IDE fills some submenus only then - View, Desktops for one), and every item is updated from
@@ -670,10 +674,15 @@ end;
 ///   was not (GxInspect).
 /// </summary>
 /// <param name="AItem">The submenu.</param>
+/// <remarks>
+///   Not clicked while <c>GMenuReadOnly</c> is set: <c>TMenuItem.Click</c> also flips an AutoCheck item and runs a linked
+///   action that has no OnClick of its own, which a <c>readOnly</c> request may not do (review, 2026-12-14).  A submenu
+///   the IDE fills only when opened then lists what it held before.
+/// </remarks>
 procedure FillSubmenu( AItem: TMenuItem );
 begin
 
-  if AItem.Count > 0 then
+  if ( AItem.Count > 0 ) and not GMenuReadOnly then
     AItem.Click;
   for var iChild := 0 to AItem.Count - 1 do
     AItem.Items[ iChild ].InitiateAction;
@@ -815,10 +824,36 @@ begin
 
 end;
 
-/// <summary><c>ide_menu</c>: the menu bar, or the branch a path names.</summary>
+/// <summary><c>ide_menu</c>'s body, declared ahead of <see cref="CmdIdeMenu"/>, which calls it.</summary>
+/// <param name="AReq">The request.</param>
+/// <returns>As <c>ide_menu</c>.</returns>
+function MenuListing( AReq: TJSONObject ): TJSONValue; forward;
+
+/// <summary>
+///   <c>ide_menu</c>: the menu bar, or the branch a path names.  Under <c>readOnly</c> no submenu is clicked to fill it
+///   (see <see cref="FillSubmenu"/>).
+/// </summary>
 /// <param name="AReq">The request: <c>path?</c> and <c>depth?</c> (default 1, at most <c>MENU_MAX_DEPTH</c>).</param>
 /// <returns>Without a path <c>{ items:[...] }</c> for the menu bar; with one the item and its branch.</returns>
+
 function CmdIdeMenu( AReq: TJSONObject ): TJSONValue;
+begin
+
+  //  Main thread only, as every caller of FillSubmenu is, so a plain global is enough.
+  GMenuReadOnly := TAutomationServer.IsReadOnlyRequest( AReq );
+  try
+    Result := MenuListing( AReq );
+  finally
+    GMenuReadOnly := False;
+  end;
+
+end;
+
+/// <summary><c>ide_menu</c>'s body; <see cref="CmdIdeMenu"/> sets <c>GMenuReadOnly</c> around it.</summary>
+/// <param name="AReq">The request: <c>path?</c>, <c>depth?</c>.</param>
+/// <returns>As <c>ide_menu</c>.</returns>
+/// <exception cref="EAutoError"><c>NoService</c>, or a path that names no item.</exception>
+function MenuListing( AReq: TJSONObject ): TJSONValue;
 begin
 
   var iDepth := OptInteger( AReq, 'depth', 1 );
@@ -1741,19 +1776,33 @@ end;
 ///   <c>debug_eval</c>: evaluates an expression the way the IDE's evaluator does - which is the
 ///   point: what the IDE calls a value is not what an external debugger calls it.
 /// </summary>
-/// <param name="AReq">The request: <c>expr</c>, <c>thread?</c>, <c>sideEffects?</c> (allow calls into the process; default false).</param>
+/// <param name="AReq">The request: <c>expr</c>, <c>thread?</c>, <c>sideEffects?</c> (allow calls into the process; default false;
+///  refused under <c>readOnly</c>).</param>
 /// <returns><c>{ expr, result, canModify, address, size }</c>, and, when <c>result</c> is a string literal, <c>value</c>
 /// (its characters, decoded by <see cref="DecodeDebuggerString"/>: escapes resolved, doubled quotes undoubled) and
 /// <c>cut</c> (True when the evaluator cut it with <c>...</c>, which <c>value</c> then leaves off).</returns>
 /// <exception cref="EAutoError">
 ///   <c>EvalError</c> with the evaluator's message; <c>EvalDeferred</c> when it had to call into the
-///   process and has no result yet; <c>EvalBusy</c> when the evaluator is busy.
+///   process and has no result yet; <c>EvalBusy</c> when the evaluator is busy; <c>NotReadOnly</c> for
+///   <c>sideEffects</c>, or an expression holding <c>:=</c>, under <c>readOnly</c>.
 /// </exception>
 function CmdDebugEval( AReq: TJSONObject ): TJSONValue;
 begin
 
   var sExpr := NeedString( AReq, 'expr', 'debug_eval' );
   var bSideEffects := OptBoolean( AReq, 'sideEffects', False );
+  //  Registered as reading, which it is only while nothing may run in the process.
+  if TAutomationServer.IsReadOnlyRequest( AReq ) then
+  begin
+    if bSideEffects then
+      raise EAutoError.CreateCode( 'NotReadOnly', 'debug_eval with "sideEffects":true can run code in the process, which ' +
+        'a readOnly request may not do' );
+    //  Whether the evaluator refuses an assignment when side effects are off is not proved, so it is not left to it
+    //  (review, 2026-12-14).
+    if Pos( ':=', sExpr ) > 0 then
+      raise EAutoError.CreateCode( 'NotReadOnly', 'debug_eval of an assignment writes to the process, which a readOnly ' +
+        'request may not do' );
+  end;
   var oThread := ResolveThread( RequireStoppedProcess, AReq );
 
   var aBuffer: TArray<Char>;
@@ -1853,9 +1902,86 @@ begin
 
 end;
 
-/// <summary><c>debug_breakpoints</c>: every source breakpoint.</summary>
+/// <summary>An address breakpoint's access type as <c>debug_breakpoints</c> names it.</summary>
+/// <param name="AAccess">The access type.</param>
+/// <returns><c>read</c>, <c>write</c> or <c>execute</c>.</returns>
+function AccessTypeText( AAccess: TOTAAccessType ): string;
+begin
+
+  case AAccess of
+    atRead:    Result := 'read';
+    atWrite:   Result := 'write';
+    atExecute: Result := 'execute';
+  else
+    raise EAutoError.CreateCode( 'Internal', Format( 'Unknown breakpoint access type %d', [ Ord( AAccess ) ] ) );
+  end;
+
+end;
+
+/// <summary>
+///   Describes an address breakpoint: a data breakpoint (<c>access</c> <c>write</c>) or one on a code address
+///   (<c>execute</c>), with what it shares with a source breakpoint.
+/// </summary>
+/// <param name="ABreakpoint">The breakpoint.</param>
+/// <returns>
+///   <c>{ address, access, dataExpr, module, enabled, condition, passCount, curPassCount, group, doBreak }</c>; <c>address</c>
+///   is where it is in the current process, <c>$0</c> where it is not valid there.
+/// </returns>
+function AddressBreakpointToJSON( const ABreakpoint: IOTAAddressBreakpoint ): TJSONObject;
+begin
+
+  Result := TJSONObject.Create;
+  try
+    Result.AddPair( 'address', Hex64( ABreakpoint.Address ) );
+    Result.AddPair( 'access', AccessTypeText( ABreakpoint.AccessType ) );
+    Result.AddPair( 'dataExpr', ABreakpoint.DataExpr );
+    Result.AddPair( 'module', ABreakpoint.ModuleName );
+    Result.AddPair( 'enabled', TJSONBool.Create( ABreakpoint.Enabled ) );
+    Result.AddPair( 'condition', ABreakpoint.Expression );
+    Result.AddPair( 'passCount', TJSONNumber.Create( ABreakpoint.PassCount ) );
+    Result.AddPair( 'curPassCount', TJSONNumber.Create( ABreakpoint.CurPassCount ) );
+    Result.AddPair( 'group', ABreakpoint.GroupName );
+    Result.AddPair( 'doBreak', TJSONBool.Create( ABreakpoint.DoBreak ) );
+  except
+    FreeAndNil( Result );
+    raise;
+  end;
+
+end;
+
+/// <summary>Finds the one address breakpoint at an address of the current process.</summary>
+/// <param name="AAddress">The address; not 0, which every breakpoint not valid in the current process reports.</param>
+/// <returns>The breakpoint, or nil when there is none there.</returns>
+/// <exception cref="EAutoError">
+///   <c>BadRequest</c> for address 0; <c>Ambiguous</c> when several breakpoints are there (a write and an execute one,
+///   say), rather than acting on whichever comes first (review, 2026-12-14).
+/// </exception>
+function FindAddressBreakpoint( AAddress: UInt64 ): IOTAAddressBreakpoint;
+begin
+
+  if AAddress = 0 then
+    raise EAutoError.CreateCode( 'BadRequest', 'Address $0 is what every address breakpoint not valid in the current ' +
+      'process reports, so it names none; delete those in the IDE''s Breakpoint List' );
+  Result := nil;
+  var oDebugger := DebuggerServices;
+  for var iBreakpoint := 0 to oDebugger.AddressBkptCount - 1 do
+  begin
+    var oCandidate := oDebugger.AddressBkpts[ iBreakpoint ];
+    if UInt64( oCandidate.Address ) <> AAddress then Continue;
+    if Result <> nil then
+      raise EAutoError.CreateCode( 'Ambiguous', Format( 'Several address breakpoints are at %s; delete them in the ' +
+        'IDE''s Breakpoint List', [ Hex64( AAddress ) ] ) );
+    Result := oCandidate;
+  end;
+
+end;
+
+/// <summary><c>debug_breakpoints</c>: every source breakpoint, and every address breakpoint (data breakpoints among them).</summary>
 /// <param name="AReq">The request (no arguments).</param>
-/// <returns><c>{ breakpoints:[ { file, line, enabled, condition, passCount } ] }</c>.</returns>
+/// <returns>
+///   <c>{ breakpoints:[ … ], addressBreakpoints:[ … ] }</c>, each as <see cref="BreakpointToJSON"/> and
+///   <see cref="AddressBreakpointToJSON"/> describe them.
+/// </returns>
 function CmdDebugBreakpoints( AReq: TJSONObject ): TJSONValue;
 begin
 
@@ -1867,10 +1993,54 @@ begin
     oRes.AddPair( 'breakpoints', oList );
     for var iBreakpoint := 0 to oDebugger.SourceBkptCount - 1 do
       oList.AddElement( BreakpointToJSON( oDebugger.SourceBkpts[ iBreakpoint ], bDebugging ) );
+    var oAddresses := TJSONArray.Create;
+    oRes.AddPair( 'addressBreakpoints', oAddresses );
+    for var iBreakpoint := 0 to oDebugger.AddressBkptCount - 1 do
+      oAddresses.AddElement( AddressBreakpointToJSON( oDebugger.AddressBkpts[ iBreakpoint ] ) );
   except
     oRes.Free;
     raise;
   end;
+  Result := oRes;
+
+end;
+
+/// <summary>
+///   <c>debug_breakpoint_data</c>: a data breakpoint, which stops the process once it has WRITTEN to the bytes watched.
+///   After GxInspect's <c>BREAKDATA</c> (svn r6253), but through the ToolsAPI's <c>NewAddressBreakpoint</c>, not the IDE's
+///   Add Data Breakpoint dialog: GxInspect drove the dialog because Delphi 2007 returns nil there, which does not reach a
+///   Delphi 13 package.  Writes only: GxInspect measured a breakpoint on READING wedging the Delphi 13 debugger (its
+///   tickets #22 and #39), so none is offered.
+/// </summary>
+/// <param name="AReq">The request: <c>address</c> (a number, <c>$hex</c> or <c>0xhex</c>), <c>length?</c> (1, 2, 4 or 8; default 4).</param>
+/// <returns>The breakpoint, as <see cref="AddressBreakpointToJSON"/> describes it.</returns>
+/// <exception cref="EAutoError">
+///   <c>BadRequest</c> for a bad address or length; <c>NoProcess</c> / <c>NotStopped</c> unless a process is stopped;
+///   <c>BreakpointFailed</c> when the debugger set none.
+/// </exception>
+function CmdDebugBreakpointData( AReq: TJSONObject ): TJSONValue;
+begin
+
+  var iAddress := AddressArgument( AReq, 'address', 'debug_breakpoint_data' );
+  var iLength := DataBreakpointLengthArgument( AReq );
+  //  Stopped, as GxInspect measured it: the debugger places the watch in a process it holds.
+  var oProcess := RequireStoppedProcess;
+
+  var oBreakpoint := DebuggerServices.NewAddressBreakpoint( TOTAAddress( iAddress ), LongWord( iLength ), atWrite, oProcess );
+  if oBreakpoint = nil then
+    raise EAutoError.CreateCode( 'BreakpointFailed', Format( 'The debugger set no data breakpoint at %s (%d bytes)',
+      [ Hex64( iAddress ), iLength ] ) );
+
+  //  The one the debugger returned, not one looked up again by address, which could be an older one there.
+  var oAddressBreakpoint: IOTAAddressBreakpoint;
+  if not Supports( oBreakpoint, IOTAAddressBreakpoint, oAddressBreakpoint ) then
+  begin
+    DebuggerServices.RemoveBreakpoint( oBreakpoint );
+    raise EAutoError.CreateCode( 'BreakpointFailed', Format( 'The debugger answered with a breakpoint at %s that is no ' +
+      'address breakpoint, so it was removed again', [ Hex64( iAddress ) ] ) );
+  end;
+  var oRes := AddressBreakpointToJSON( oAddressBreakpoint );
+  oRes.AddPair( 'length', TJSONNumber.Create( iLength ) );
   Result := oRes;
 
 end;
@@ -1955,12 +2125,25 @@ begin
 
 end;
 
-/// <summary><c>debug_breakpoint_delete</c>: removes the source breakpoint on a line.</summary>
-/// <param name="AReq">The request: <c>file</c>, <c>line</c>.</param>
-/// <returns><c>{ deleted:true, file, line }</c>.</returns>
-/// <exception cref="EAutoError"><c>NoBreakpoint</c> when there is none on that line.</exception>
+/// <summary><c>debug_breakpoint_delete</c>: removes the source breakpoint on a line, or the address breakpoint at an address.</summary>
+/// <param name="AReq">The request: <c>file</c> and <c>line</c>, or <c>address</c> (as <c>debug_breakpoints</c> lists it).</param>
+/// <returns><c>{ deleted:true, file, line }</c>, or <c>{ deleted:true, address }</c>.</returns>
+/// <exception cref="EAutoError"><c>NoBreakpoint</c> when there is none on that line or at that address.</exception>
 function CmdDebugBreakpointDelete( AReq: TJSONObject ): TJSONValue;
 begin
+
+  if AReq.GetValue( 'address' ) <> nil then
+  begin
+    var iAddress := AddressArgument( AReq, 'address', 'debug_breakpoint_delete' );
+    var oAddressBreakpoint := FindAddressBreakpoint( iAddress );
+    if oAddressBreakpoint = nil then
+      raise EAutoError.CreateCode( 'NoBreakpoint', Format( 'No address breakpoint at %s', [ Hex64( iAddress ) ] ) );
+    DebuggerServices.RemoveBreakpoint( oAddressBreakpoint );
+    var oDeleted := TJSONObject.Create;
+    oDeleted.AddPair( 'deleted', TJSONBool.Create( True ) );
+    oDeleted.AddPair( 'address', Hex64( iAddress ) );
+    Exit( oDeleted );
+  end;
 
   var sFile := NeedString( AReq, 'file', 'debug_breakpoint_delete' );
   var iLine := NeedInteger( AReq, 'line', 'debug_breakpoint_delete' );
@@ -3649,28 +3832,28 @@ end;
 procedure RegisterIdeCommands;
 begin
 
-  TAutomationServer.RegisterCommand( 'tree_text', CmdTreeText );
-  TAutomationServer.RegisterCommand( 'ide_modified', CmdIdeModified );
+  TAutomationServer.RegisterCommand( 'tree_text', CmdTreeText, actMainThread, acaRead );
+  TAutomationServer.RegisterCommand( 'ide_modified', CmdIdeModified, actMainThread, acaRead );
   TAutomationServer.RegisterCommand( 'ide_quit', CmdIdeQuit, actWorkerThread );
-  TAutomationServer.RegisterCommand( 'ide_menu', CmdIdeMenu );
+  TAutomationServer.RegisterCommand( 'ide_menu', CmdIdeMenu, actMainThread, acaRead );
   TAutomationServer.RegisterCommand( 'ide_menu_click', CmdIdeMenuClick );
   TAutomationServer.RegisterCommand( 'ide_open_file', CmdIdeOpenFile );
-  TAutomationServer.RegisterCommand( 'ide_modules', CmdIdeModules );
+  TAutomationServer.RegisterCommand( 'ide_modules', CmdIdeModules, actMainThread, acaRead );
   TAutomationServer.RegisterCommand( 'ide_close_module', CmdIdeCloseModule );
   TAutomationServer.RegisterCommand( 'ide_save', CmdIdeSave );
-  TAutomationServer.RegisterCommand( 'ide_projects', CmdIdeProjects );
+  TAutomationServer.RegisterCommand( 'ide_projects', CmdIdeProjects, actMainThread, acaRead );
   TAutomationServer.RegisterCommand( 'ide_set_project', CmdIdeSetProject );
-  TAutomationServer.RegisterCommand( 'ide_actions', CmdIdeActions );
+  TAutomationServer.RegisterCommand( 'ide_actions', CmdIdeActions, actMainThread, acaRead );
   TAutomationServer.RegisterCommand( 'ide_action', CmdIdeAction );
   TAutomationServer.RegisterCommand( 'ide_designer_show', CmdIdeDesignerShow );
-  TAutomationServer.RegisterCommand( 'ide_designer_screenshot', CmdIdeDesignerScreenshot, actWorkerThread );
-  TAutomationServer.RegisterCommand( 'ide_designer_selection', CmdIdeDesignerSelection );
+  TAutomationServer.RegisterCommand( 'ide_designer_screenshot', CmdIdeDesignerScreenshot, actWorkerThread, acaRead );
+  TAutomationServer.RegisterCommand( 'ide_designer_selection', CmdIdeDesignerSelection, actMainThread, acaRead );
   TAutomationServer.RegisterCommand( 'ide_designer_select', CmdIdeDesignerSelect );
   TAutomationServer.RegisterCommand( 'ide_designer_deselect', CmdIdeDesignerDeselect );
   TAutomationServer.RegisterCommand( 'ide_view_as_text', CmdIdeViewAsText );
   TAutomationServer.RegisterCommand( 'ide_view_as_form', CmdIdeViewAsForm );
 
-  TAutomationServer.RegisterCommand( 'debug_state', CmdDebugState );
+  TAutomationServer.RegisterCommand( 'debug_state', CmdDebugState, actMainThread, acaRead );
   TAutomationServer.RegisterCommand( 'debug_attach', CmdDebugAttach );
   TAutomationServer.RegisterCommand( 'debug_detach', CmdDebugDetach );
   TAutomationServer.RegisterCommand( 'debug_pause', CmdDebugPause );
@@ -3678,16 +3861,17 @@ begin
   TAutomationServer.RegisterCommand( 'debug_step', CmdDebugStep, actWorkerThread );
   TAutomationServer.RegisterCommand( 'debug_run_to', CmdDebugRunTo, actWorkerThread );
   TAutomationServer.RegisterCommand( 'debug_terminate', CmdDebugTerminate );
-  TAutomationServer.RegisterCommand( 'debug_threads', CmdDebugThreads );
+  TAutomationServer.RegisterCommand( 'debug_threads', CmdDebugThreads, actMainThread, acaRead );
   TAutomationServer.RegisterCommand( 'debug_set_thread', CmdDebugSetThread );
-  TAutomationServer.RegisterCommand( 'debug_stack', CmdDebugStack );
-  TAutomationServer.RegisterCommand( 'debug_registers', CmdDebugRegisters );
-  TAutomationServer.RegisterCommand( 'debug_memory', CmdDebugMemory );
-  TAutomationServer.RegisterCommand( 'debug_disasm', CmdDebugDisasm );
-  TAutomationServer.RegisterCommand( 'debug_eval', CmdDebugEval );
-  TAutomationServer.RegisterCommand( 'debug_breakpoints', CmdDebugBreakpoints );
+  TAutomationServer.RegisterCommand( 'debug_stack', CmdDebugStack, actMainThread, acaRead );
+  TAutomationServer.RegisterCommand( 'debug_registers', CmdDebugRegisters, actMainThread, acaRead );
+  TAutomationServer.RegisterCommand( 'debug_memory', CmdDebugMemory, actMainThread, acaRead );
+  TAutomationServer.RegisterCommand( 'debug_disasm', CmdDebugDisasm, actMainThread, acaRead );
+  TAutomationServer.RegisterCommand( 'debug_eval', CmdDebugEval, actMainThread, acaRead );
+  TAutomationServer.RegisterCommand( 'debug_breakpoints', CmdDebugBreakpoints, actMainThread, acaRead );
   TAutomationServer.RegisterCommand( 'debug_breakpoint_set', CmdDebugBreakpointSet );
   TAutomationServer.RegisterCommand( 'debug_breakpoint_delete', CmdDebugBreakpointDelete );
+  TAutomationServer.RegisterCommand( 'debug_breakpoint_data', CmdDebugBreakpointData );
 
   var oDebugger: IOTADebuggerServices;
   if ( GNotifierIndex < 0 ) and Supports( BorlandIDEServices, IOTADebuggerServices, oDebugger ) then
