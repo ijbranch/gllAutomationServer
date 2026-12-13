@@ -2011,15 +2011,28 @@ end;
 ///   Add Data Breakpoint dialog: GxInspect drove the dialog because Delphi 2007 returns nil there, which does not reach a
 ///   Delphi 13 package.  Writes only: GxInspect measured a breakpoint on READING wedging the Delphi 13 debugger (its
 ///   tickets #22 and #39), so none is offered.
+///   <para>
+///     Refused unless <c>experimental:true</c>: live tests on 2026-12-14 (64-bit IDE, Win64 process) found that neither
+///     this breakpoint nor one made through the IDE's own Add Data Breakpoint dialog ever stops the process, so a reply
+///     saying it was set would mislead.  The flag keeps the route for re-testing (a Win32 process, a later RAD Studio).
+///   </para>
 /// </summary>
-/// <param name="AReq">The request: <c>address</c> (a number, <c>$hex</c> or <c>0xhex</c>), <c>length?</c> (1, 2, 4 or 8; default 4).</param>
+/// <param name="AReq">
+///   The request: <c>address</c> (a number, <c>$hex</c> or <c>0xhex</c>), <c>length?</c> (1, 2, 4 or 8; default 4),
+///   <c>experimental?</c> (must be true).
+/// </param>
 /// <returns>The breakpoint, as <see cref="AddressBreakpointToJSON"/> describes it.</returns>
 /// <exception cref="EAutoError">
-///   <c>BadRequest</c> for a bad address or length; <c>NoProcess</c> / <c>NotStopped</c> unless a process is stopped;
-///   <c>BreakpointFailed</c> when the debugger set none.
+///   <c>NotSupported</c> without <c>experimental:true</c>; <c>BadRequest</c> for a bad address or length;
+///   <c>NoProcess</c> / <c>NotStopped</c> unless a process is stopped; <c>BreakpointFailed</c> when the debugger set none.
 /// </exception>
 function CmdDebugBreakpointData( AReq: TJSONObject ): TJSONValue;
 begin
+
+  if not OptBoolean( AReq, 'experimental', False ) then
+    raise EAutoError.CreateCode( 'NotSupported', 'debug_breakpoint_data: a data breakpoint is set but never stops the ' +
+      'process in the 64-bit IDE (tested 2026-12-14, also when made through the IDE''s own dialog); pass ' +
+      '"experimental":true to set one anyway' );
 
   var iAddress := AddressArgument( AReq, 'address', 'debug_breakpoint_data' );
   var iLength := DataBreakpointLengthArgument( AReq );
