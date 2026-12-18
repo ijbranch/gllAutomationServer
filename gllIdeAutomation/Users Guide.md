@@ -535,7 +535,9 @@ closed in `closedGroups` (since 1.2.1).
 { "token":"…", "id":3, "cmd":"ide_menu_click", "path":"Run|Run" }
 ```
 
-The click happens after the answer, so check `dialogs` next if it opens one.
+The click happens after the answer, so check `dialogs` next if it opens one.  While a dialog is open, the commands that
+change something in the IDE are refused with `IdeAsking` (since 1.3.3), just as the dialog keeps a person from the menus:
+answer it first.  After a compile with errors that is the Compile dialog, which waits for OK.
 
 **The debugger.** A typical session against the active project:
 

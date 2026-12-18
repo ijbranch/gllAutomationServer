@@ -252,6 +252,95 @@ begin
 
 end;
 
+type
+  /// <summary>Where an enumeration callback hands back the window it found.</summary>
+  PWindowHandle = ^HWND;
+
+/// <summary><c>EnumThreadWindows</c> callback: stops at the first visible, enabled Win32 dialog (<c>#32770</c>) and hands it back.</summary>
+/// <param name="AWnd">The window.</param>
+/// <param name="AParam">Points to the <c>HWND</c> that receives it.</param>
+/// <returns>False once one is found, to end the enumeration.</returns>
+function EnumPromptProc( AWnd: HWND; AParam: LPARAM ): BOOL; stdcall;
+begin
+
+  Result := True;
+  if not ( IsWindowVisible( AWnd ) and IsWindowEnabled( AWnd ) ) then Exit;
+  var aClass: array[ 0..63 ] of Char;
+  aClass[ 0 ] := #0;
+  GetClassName( AWnd, aClass, Length( aClass ) );
+  if string( aClass ) = '#32770' then
+  begin
+    PWindowHandle( AParam )^ := AWnd;
+    Result := False;
+  end;
+
+end;
+
+/// <summary>
+///   The caption of the modal prompt the IDE is showing, if any: a VCL form shown modally (the debugger's
+///   exception notification, "Confirm") or a Win32 dialog of the main thread. Called on the main thread.
+/// </summary>
+/// <returns>The caption, '' when nothing is asking; <c>(untitled)</c> for a prompt with no caption.</returns>
+function ModalPromptCaption: string;
+begin
+
+  for var iForm := 0 to Screen.FormCount - 1 do
+  begin
+    var oForm := Screen.Forms[ iForm ];
+    if oForm.Visible and ( fsModal in oForm.FormState ) then
+      Exit( if oForm.Caption <> '' then oForm.Caption else '(untitled)' );
+  end;
+
+  var hPrompt: HWND := 0;
+  EnumThreadWindows( MainThreadID, @EnumPromptProc, LPARAM( @hPrompt ) );
+  if hPrompt = 0 then Exit( '' );
+  var aText: array[ 0..255 ] of Char;
+  aText[ 0 ] := #0;
+  GetWindowText( hPrompt, aText, Length( aText ) );
+  Result := if string( aText ) <> '' then string( aText ) else '(untitled)';
+
+end;
+
+/// <summary>
+///   Refuses a command while the IDE is asking something.  Its open dialog disables the menus and windows for a person,
+///   but not for a command, which would act behind the dialog's back:
+/// </summary>
+/// <remarks>
+///   <para>A second Project, Compile issued while the first one's dialog still waited for OK freed that dialog - the IDE
+///     keeps one for every build - under the first one's <c>ShowModal</c>: an access violation in
+///     <c>TWinControl.HandleNeeded</c> ( 2026-12-19, from a dump ).</para>
+///   <para>The debugger's exception notification leaves the process reading as stopped, yet a step or run issued meanwhile
+///     does nothing visible: the command waited out its timeout and answered <c>stopped:false</c>, and the process ran on
+///     once the box was answered ( GxInspect, measured ).</para>
+/// </remarks>
+/// <param name="AWhat">What was asked for, for the message.</param>
+/// <exception cref="EAutoError"><c>IdeAsking</c> while a modal prompt is up; <c>error.data</c> is its caption.</exception>
+procedure RefuseWhileIdeAsks( const AWhat: string );
+begin
+
+  var sCaption := ModalPromptCaption;
+  if sCaption <> '' then
+    raise EAutoError.CreateCodeData( 'IdeAsking', Format( 'The IDE is asking something ("%s"); answer it with dialogs first, ' +
+      'then %s again', [ sCaption, AWhat ] ), TJSONString.Create( sCaption ) );
+
+end;
+
+/// <summary>Registers a main-thread command that changes something, refused while the IDE is asking something.</summary>
+/// <param name="AName">The command's name.</param>
+/// <param name="AHandler">Its handler.</param>
+/// <exception cref="EArgumentException">An empty name, a nil handler, or a name already registered.</exception>
+procedure RegisterUnlessAsking( const AName: string; const AHandler: TAutomationCommand );
+begin
+
+  TAutomationServer.RegisterCommand( AName,
+    function( ARequest: TJSONObject ): TJSONValue
+    begin
+      RefuseWhileIdeAsks( AName );
+      Result := AHandler( ARequest );
+    end );
+
+end;
+
 /// <summary>Formats an address or register as 16 hex digits.</summary>
 /// <param name="AValue">The value.</param>
 /// <returns>For example <c>00000000004A1F30</c>.</returns>
@@ -922,11 +1011,13 @@ begin
       //  freed TMenuItem must not be clicked.
       var aAgain: TArray<TMenuItem>;
       try
+        //  Asked again: in the gap a dialog may have opened, an earlier scheduled click's for one.
+        RefuseWhileIdeAsks( 'ide_menu_click' );
         var oAgain := ResolveMenuPath( sPath, aAgain );
         if oAgain.Name = sName then
           oAgain.Click;
       except
-        on EAutoError do ;   // the item went away in the gap: there is nobody left to tell
+        on EAutoError do ;   // the item went away or a dialog opened in the gap: there is nobody left to tell
       end;
     end );
 
@@ -1038,73 +1129,6 @@ begin
   Result.AddPair( 'exe', oProcess.ExeName );
   if ( oProcess.ProcessState in STOPPED_STATES ) and Assigned( oProcess.CurrentThread ) then
     Result.AddPair( 'location', ThreadToJSON( oProcess.CurrentThread, True ) );
-
-end;
-
-type
-  /// <summary>Where an enumeration callback hands back the window it found.</summary>
-  PWindowHandle = ^HWND;
-
-/// <summary><c>EnumThreadWindows</c> callback: stops at the first visible, enabled Win32 dialog (<c>#32770</c>) and hands it back.</summary>
-/// <param name="AWnd">The window.</param>
-/// <param name="AParam">Points to the <c>HWND</c> that receives it.</param>
-/// <returns>False once one is found, to end the enumeration.</returns>
-function EnumPromptProc( AWnd: HWND; AParam: LPARAM ): BOOL; stdcall;
-begin
-
-  Result := True;
-  if not ( IsWindowVisible( AWnd ) and IsWindowEnabled( AWnd ) ) then Exit;
-  var aClass: array[ 0..63 ] of Char;
-  aClass[ 0 ] := #0;
-  GetClassName( AWnd, aClass, Length( aClass ) );
-  if string( aClass ) = '#32770' then
-  begin
-    PWindowHandle( AParam )^ := AWnd;
-    Result := False;
-  end;
-
-end;
-
-/// <summary>
-///   The caption of the modal prompt the IDE is showing, if any: a VCL form shown modally (the debugger's
-///   exception notification, "Confirm") or a Win32 dialog of the main thread. Called on the main thread.
-/// </summary>
-/// <returns>The caption, '' when nothing is asking; <c>(untitled)</c> for a prompt with no caption.</returns>
-function ModalPromptCaption: string;
-begin
-
-  for var iForm := 0 to Screen.FormCount - 1 do
-  begin
-    var oForm := Screen.Forms[ iForm ];
-    if oForm.Visible and ( fsModal in oForm.FormState ) then
-      Exit( if oForm.Caption <> '' then oForm.Caption else '(untitled)' );
-  end;
-
-  var hPrompt: HWND := 0;
-  EnumThreadWindows( MainThreadID, @EnumPromptProc, LPARAM( @hPrompt ) );
-  if hPrompt = 0 then Exit( '' );
-  var aText: array[ 0..255 ] of Char;
-  aText[ 0 ] := #0;
-  GetWindowText( hPrompt, aText, Length( aText ) );
-  Result := if string( aText ) <> '' then string( aText ) else '(untitled)';
-
-end;
-
-/// <summary>
-///   Refuses to set the process going while the IDE is asking something. The debugger's exception notification
-///   leaves the process reading as stopped, yet a step or run issued meanwhile does nothing visible: the command
-///   waited out its timeout and answered <c>stopped:false</c>, and the process ran on once the box was answered
-///   (GxInspect, measured).
-/// </summary>
-/// <param name="AWhat">What was asked for, for the message.</param>
-/// <exception cref="EAutoError"><c>IdeAsking</c> while a modal prompt is up; <c>error.data</c> is its caption.</exception>
-procedure RefuseWhileIdeAsks( const AWhat: string );
-begin
-
-  var sCaption := ModalPromptCaption;
-  if sCaption <> '' then
-    raise EAutoError.CreateCodeData( 'IdeAsking', Format( 'The IDE is asking something ("%s"), and a %s does nothing until it ' +
-      'is answered; answer it with dialogs first', [ sCaption, AWhat ] ), TJSONString.Create( sCaption ) );
 
 end;
 
@@ -2837,7 +2861,9 @@ begin
     procedure
     begin
       //  Found again rather than captured: in the gap the IDE may have freed it (a project closed, a plug-in unloaded).
+      //  A dialog may have opened in it too.
       try
+        RefuseWhileIdeAsks( 'ide_action' );
         var oAgain := FindIdeAction( sName );
         if Assigned( oAgain ) then
         begin
@@ -2846,7 +2872,7 @@ begin
             oAgain.Execute;
         end;
       except
-        on EAutoError do ;   // the action list went away in the gap: there is nobody left to tell
+        on EAutoError do ;   // the action list went away or a dialog opened in the gap: there is nobody left to tell
       end;
     end );
 
@@ -3845,26 +3871,27 @@ end;
 procedure RegisterIdeCommands;
 begin
 
+  //  Not ide_quit: it is the way out of an IDE that is asking, and has its own modes for what is unsaved.
   TAutomationServer.RegisterCommand( 'tree_text', CmdTreeText, actMainThread, acaRead );
   TAutomationServer.RegisterCommand( 'ide_modified', CmdIdeModified, actMainThread, acaRead );
   TAutomationServer.RegisterCommand( 'ide_quit', CmdIdeQuit, actWorkerThread );
   TAutomationServer.RegisterCommand( 'ide_menu', CmdIdeMenu, actMainThread, acaRead );
-  TAutomationServer.RegisterCommand( 'ide_menu_click', CmdIdeMenuClick );
-  TAutomationServer.RegisterCommand( 'ide_open_file', CmdIdeOpenFile );
+  RegisterUnlessAsking( 'ide_menu_click', CmdIdeMenuClick );
+  RegisterUnlessAsking( 'ide_open_file', CmdIdeOpenFile );
   TAutomationServer.RegisterCommand( 'ide_modules', CmdIdeModules, actMainThread, acaRead );
-  TAutomationServer.RegisterCommand( 'ide_close_module', CmdIdeCloseModule );
-  TAutomationServer.RegisterCommand( 'ide_save', CmdIdeSave );
+  RegisterUnlessAsking( 'ide_close_module', CmdIdeCloseModule );
+  RegisterUnlessAsking( 'ide_save', CmdIdeSave );
   TAutomationServer.RegisterCommand( 'ide_projects', CmdIdeProjects, actMainThread, acaRead );
-  TAutomationServer.RegisterCommand( 'ide_set_project', CmdIdeSetProject );
+  RegisterUnlessAsking( 'ide_set_project', CmdIdeSetProject );
   TAutomationServer.RegisterCommand( 'ide_actions', CmdIdeActions, actMainThread, acaRead );
-  TAutomationServer.RegisterCommand( 'ide_action', CmdIdeAction );
-  TAutomationServer.RegisterCommand( 'ide_designer_show', CmdIdeDesignerShow );
+  RegisterUnlessAsking( 'ide_action', CmdIdeAction );
+  RegisterUnlessAsking( 'ide_designer_show', CmdIdeDesignerShow );
   TAutomationServer.RegisterCommand( 'ide_designer_screenshot', CmdIdeDesignerScreenshot, actWorkerThread, acaRead );
   TAutomationServer.RegisterCommand( 'ide_designer_selection', CmdIdeDesignerSelection, actMainThread, acaRead );
-  TAutomationServer.RegisterCommand( 'ide_designer_select', CmdIdeDesignerSelect );
-  TAutomationServer.RegisterCommand( 'ide_designer_deselect', CmdIdeDesignerDeselect );
-  TAutomationServer.RegisterCommand( 'ide_view_as_text', CmdIdeViewAsText );
-  TAutomationServer.RegisterCommand( 'ide_view_as_form', CmdIdeViewAsForm );
+  RegisterUnlessAsking( 'ide_designer_select', CmdIdeDesignerSelect );
+  RegisterUnlessAsking( 'ide_designer_deselect', CmdIdeDesignerDeselect );
+  RegisterUnlessAsking( 'ide_view_as_text', CmdIdeViewAsText );
+  RegisterUnlessAsking( 'ide_view_as_form', CmdIdeViewAsForm );
 
   TAutomationServer.RegisterCommand( 'debug_state', CmdDebugState, actMainThread, acaRead );
   TAutomationServer.RegisterCommand( 'debug_attach', CmdDebugAttach );
